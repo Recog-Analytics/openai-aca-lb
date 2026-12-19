@@ -317,6 +317,30 @@ public class HealthStateTests
     }
 
     [Fact]
+    public void InFlightLimitCountsAllAttemptsOnceAndIsScopedToTheDiscoveredEntry()
+    {
+        var fixture = new Fixture("a");
+        var id = fixture.Id("a");
+        var held = fixture.Acquire("a")!;
+        fixture.Refresh();
+        Assert.Null(fixture.State.TryAcquire(id, 1));
+        held.Complete(HealthOutcome.Failure);
+        held.Dispose();
+        var prior = fixture.State.TryAcquire(id, 1);
+        Assert.NotNull(prior);
+        Assert.Null(fixture.State.TryAcquire(id, 1));
+
+        fixture.Deployments.Clear();
+        fixture.Refresh();
+        fixture.Deployments.Add(DiscoveryRefreshTests.Deployment("a"));
+        fixture.Refresh();
+        using var replacement = fixture.State.TryAcquire(id, 1);
+        Assert.NotNull(replacement);
+        prior.Dispose();
+        Assert.Null(fixture.State.TryAcquire(id, 1));
+    }
+
+    [Fact]
     public void ModelChangeIgnoresLatencyFromAnOldInflightAttempt()
     {
         var fixture = new Fixture();

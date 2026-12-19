@@ -14,7 +14,7 @@ public interface IHealthState
 {
     void Reconcile(RoutingTable table, IReadOnlyDictionary<string, ModelHealthOverride> modelOverrides);
     IReadOnlyList<DeploymentHealthSnapshot> GetSnapshot();
-    HealthAttempt? TryAcquire(string deploymentId);
+    HealthAttempt? TryAcquire(string deploymentId, int? healthyInFlightLimit = null);
 }
 
 public sealed class HealthAttempt : IDisposable
@@ -122,17 +122,20 @@ public sealed class HealthState(TimeProvider timeProvider, IHealthObserver? obse
         }
     }
 
-    public HealthAttempt? TryAcquire(string deploymentId)
+    public HealthAttempt? TryAcquire(string deploymentId, int? healthyInFlightLimit = null)
     {
         lock (gate)
         {
             var now = timeProvider.GetUtcNow();
+            if (!deployments.TryGetValue(deploymentId, out var entry) || entry.InFlight >= healthyInFlightLimit)
+                return null;
             EvaluateLatency(now);
-            if (!deployments.TryGetValue(deploymentId, out var entry))
-                return null;
             var account = accounts[entry.Deployment.AccountId];
-            if (!CanAcquire(entry, account, now))
+            if (!CanAcquire(entry, account, now) || (healthyInFlightLimit.HasValue &&
+                (account.IsOpen || State(entry, now) != DeploymentHealth.Healthy)))
                 return null;
+            // Reserve under the same lock as the limit check. All traffic contributes to local load.
+            entry.InFlight++;
             var deploymentProbe = entry.Circuit.Acquire();
             var accountProbe = account.Acquire();
             var latency = entry.Latency;
@@ -161,6 +164,7 @@ public sealed class HealthState(TimeProvider timeProvider, IHealthObserver? obse
         lock (gate)
         {
             // A completion from a removed deployment cannot update a later incarnation of its ARM ID.
+            entry.InFlight--;
             var now = timeProvider.GetUtcNow();
             EvaluateLatency(now);
             if (!deployments.TryGetValue(entry.Deployment.Id, out var current) || !ReferenceEquals(entry, current))
@@ -254,6 +258,7 @@ public sealed class HealthState(TimeProvider timeProvider, IHealthObserver? obse
     private sealed class Entry(Deployment deployment)
     {
         public Deployment Deployment { get; set; } = deployment;
+        public int InFlight { get; set; }
         public CircuitBreaker Circuit { get; } = new();
         public DegradationTracker Latency { get; set; } = new();
         public DateTimeOffset ThrottledUntil { get; set; }

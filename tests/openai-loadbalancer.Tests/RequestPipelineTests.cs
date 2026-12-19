@@ -26,6 +26,7 @@ public partial class RequestPipelineTests
     private const string Model = "gpt-4o@2024-11-20";
     private const string Key = "lbk_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
     private const string Path = "/openai/deployments/" + Model + "/chat/completions?api-version=2024-10-21";
+    private static readonly PrefixAffinityOptions Pilot = new() { Enabled = true, Callers = ["integration-caller"], TierConcurrency = 2 };
 
     [Theory]
     [InlineData(false)]
@@ -370,6 +371,145 @@ public partial class RequestPipelineTests
         Assert.False(body.RootElement.GetProperty("stream").GetBoolean());
     }
 
+    [Theory]
+    [InlineData(null)]
+    [InlineData("0")]
+    [InlineData("5")]
+    public void PrefixAffinityConfigurationDefaultsOffAndRequiresPositiveTierConcurrency(string? concurrency)
+    {
+        var settings = new Dictionary<string, string?>();
+        if (concurrency != null)
+        {
+            settings["RequestPipeline:PrefixAffinity:Enabled"] = "true";
+            settings["RequestPipeline:PrefixAffinity:Callers:0"] = "synthetic";
+            settings["RequestPipeline:PrefixAffinity:TierConcurrency"] = concurrency;
+        }
+        var configuration = new ConfigurationBuilder().AddInMemoryCollection(settings).Build();
+        using var services = new ServiceCollection().AddRequestPipeline(configuration).BuildServiceProvider();
+        var options = services.GetRequiredService<IOptions<RequestPipelineOptions>>();
+        if (concurrency == "0")
+        {
+            Assert.Throws<OptionsValidationException>(() => options.Value);
+            return;
+        }
+        var pilot = options.Value.PrefixAffinity;
+        Assert.Equal(concurrency != null, pilot.Enabled);
+        Assert.Equal(concurrency != null, pilot.Includes("synthetic"));
+        Assert.False(pilot.Includes("other"));
+        Assert.Equal(concurrency == null ? 8 : 5, pilot.TierConcurrency);
+    }
+
+    [Theory]
+    [InlineData(false, "integration-caller", false)]
+    [InlineData(true, null, false)]
+    [InlineData(true, "Integration-caller", false)]
+    [InlineData(true, "integration-caller", true)]
+    public async Task PrefixAffinityRequiresBothEnablementAndExactCallerOptIn(bool enabled, string? caller, bool active)
+    {
+        var settings = new PrefixAffinityOptions { Enabled = enabled, Callers = caller == null ? [] : [caller] };
+        await using var server = await Server.StartAsync(context => context.Response.WriteAsync("ok"));
+        await using var proxy = await Proxy.StartAsync([
+            Source(server, "shared", account: "west"), Source(server, "shared", account: "east")], prefixAffinity: settings);
+        foreach (var transcript in new[] { "one", "two" })
+        {
+            using var request = Request("/openai/v1/responses", RequestInputTests.PilotBody
+                .Replace("gpt-4o", "shared").Replace("synthetic visit", transcript));
+            using var response = await proxy.Client.SendAsync(request);
+            Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        }
+        await WaitUntilAsync(() => proxy.History.GetRecent(2).Count == 2);
+        Assert.Equal(active ? 2 : 0, proxy.Health.LimitedAttempts);
+        if (active)
+            Assert.Single(proxy.History.GetRecent(2).Select(record => record.Attempts.Single().DeploymentId).Distinct());
+        proxy.Health.AssertReleased();
+    }
+
+    [Fact]
+    public async Task PilotRetriesThrottledPtuPeersBeforePaygAndKeepsExistingTelemetry()
+    {
+        var count = 0;
+        await using var server = await Server.StartAsync(async context =>
+        {
+            var number = Interlocked.Increment(ref count);
+            context.Response.Headers["apim-request-id"] = $"backend-{number}";
+            if (number < 3)
+            {
+                context.Response.StatusCode = 429;
+                context.Response.Headers.RetryAfter = "120";
+            }
+            await context.Response.WriteAsync("response");
+        });
+        await using var proxy = await Proxy.StartAsync([
+            Source(server, "a", "ProvisionedManaged"), Source(server, "b", "ProvisionedManaged"),
+            Source(server, "foreign", "ProvisionedManaged", "eastus"), Source(server, "payg")], prefixAffinity: Pilot);
+        using var request = Request("/v1/responses", RequestInputTests.PilotBody);
+        using var response = await proxy.Client.SendAsync(request);
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        Assert.Equal("payg", Header(response, "x-lb-deployment"));
+        Assert.Equal("3", Header(response, "x-lb-attempts"));
+        Assert.Equal(1, proxy.Health.LimitedAttempts);
+        var record = await CompletedRequestAsync(proxy);
+        Assert.Equal(new[] { 0, 0, 1 }, record.Attempts.Select(attempt => attempt.Tier));
+        Assert.Equal(new[] { "a", "b", "payg" }, record.Attempts.Select(attempt => attempt.Deployment).Order());
+        Assert.Equal(new[] { "backend-1", "backend-2", "backend-3" }, record.Attempts.Select(attempt => attempt.BackendRequestId));
+        var serialized = JsonSerializer.Serialize(record);
+        Assert.DoesNotContain("shared rules", serialized);
+        Assert.DoesNotContain("synthetic visit", serialized);
+        Assert.DoesNotContain("affinity", serialized, StringComparison.OrdinalIgnoreCase);
+        proxy.Health.AssertReleased();
+    }
+
+    [Fact]
+    public async Task PilotHoldsShareUntilStreamFailsThenRestoresPreferenceWithoutRetry()
+    {
+        var abort = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        await using var server = await Server.StartAsync(async context =>
+        {
+            using var body = await JsonDocument.ParseAsync(context.Request.Body);
+            if (!body.RootElement.GetProperty("stream").GetBoolean())
+            {
+                await context.Response.WriteAsync("ok");
+                return;
+            }
+            context.Response.ContentType = "text/event-stream";
+            await context.Response.WriteAsync("data: first\n\n");
+            await context.Response.Body.FlushAsync();
+            await abort.Task.WaitAsync(context.RequestAborted);
+            context.Abort();
+        });
+        await using var proxy = await Proxy.StartAsync([
+            Source(server, "a", "ProvisionedManaged"), Source(server, "b", "ProvisionedManaged")], prefixAffinity: Pilot);
+        try
+        {
+            using var request = Request("/v1/responses", RequestInputTests.PilotBody.Replace("false", "true"));
+            using var response = await proxy.Client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead);
+            var preferred = Header(response, "x-lb-deployment");
+            using var reader = new StreamReader(await response.Content.ReadAsStreamAsync());
+            Assert.Equal("data: first", await reader.ReadLineAsync().WaitAsync(TimeSpan.FromSeconds(5)));
+            Assert.NotEqual(preferred, await SendAsync());
+            abort.TrySetResult();
+            await Assert.ThrowsAnyAsync<IOException>(() => reader.ReadToEndAsync().WaitAsync(TimeSpan.FromSeconds(5)));
+            await WaitUntilAsync(() => proxy.History.GetRecent(2).Count == 2);
+            var failed = Assert.Single(proxy.History.GetRecent(2), record => record.Streaming);
+            Assert.Equal("Failure", Assert.Single(failed.Attempts).HealthOutcome);
+            Assert.Equal(preferred, await SendAsync());
+            Assert.Equal(3, server.RequestCount);
+            await WaitUntilAsync(() => proxy.History.GetRecent(3).Count == 3);
+            proxy.Health.AssertReleased();
+        }
+        finally
+        {
+            abort.TrySetResult();
+        }
+
+        async Task<string> SendAsync()
+        {
+            using var request = Request("/v1/responses", RequestInputTests.PilotBody);
+            using var response = await proxy.Client.SendAsync(request);
+            return Header(response, "x-lb-deployment");
+        }
+    }
+
     [Fact]
     public async Task StreamsEachChunkBeforeBackendCompletesAndWithoutTotalDurationTimeout()
     {
@@ -596,6 +736,7 @@ public partial class RequestPipelineTests
         Assert.Equal("client_abort", record.Outcome);
         Assert.Equal("Ignored", Assert.Single(record.Attempts).HealthOutcome);
         Assert.Null(record.Attempts[0].RetryReason);
+        proxy.Health.AssertReleased();
     }
 
     [Fact]
@@ -617,6 +758,7 @@ public partial class RequestPipelineTests
         Assert.Equal("client_abort", record.Outcome);
         Assert.Equal("AccountFailure", Assert.Single(record.Attempts).HealthOutcome);
         Assert.Equal(0, fallback.RequestCount);
+        proxy.Health.AssertReleased();
     }
 
     [Fact]
@@ -663,6 +805,7 @@ public partial class RequestPipelineTests
         Assert.Equal("first error", await response.Content.ReadAsStringAsync());
         Assert.Equal("1", Header(response, "x-lb-attempts"));
         Assert.Equal(0, fallback.RequestCount);
+        proxy.Health.AssertReleased();
     }
 
     [Fact]
@@ -1072,7 +1215,8 @@ public partial class RequestPipelineTests
         });
         await using var proxy = await Proxy.StartAsync([Source(backend, "llm-whisper", model: new("whisper", "001"))]);
         using var request = new HttpRequestMessage(HttpMethod.Post,
-            "/openai/deployments/llm-whisper/audio/transcriptions?api-version=2024-06-01") { Content = new ByteArrayContent(sent) };
+            "/openai/deployments/llm-whisper/audio/transcriptions?api-version=2024-06-01")
+        { Content = new ByteArrayContent(sent) };
         request.Content.Headers.TryAddWithoutValidation("Content-Type", contentType);
         request.Headers.Add("api-key", Key);
         using var response = await proxy.Client.SendAsync(request);
@@ -1180,7 +1324,8 @@ public partial class RequestPipelineTests
         public static async Task<Proxy> StartAsync(DiscoveredDeployment[] deployments, TimeSpan? ttfbTimeout = null,
             TimeSpan? overallTimeout = null, IRetryBudget? retryBudget = null, bool publishSnapshot = true,
             Exception? bodyReadException = null, IBackendTokenProvider? tokenProvider = null,
-            RoutingOverrides? overrides = null, TimeProvider? clock = null, int? maximumBodyBytes = null)
+            RoutingOverrides? overrides = null, TimeProvider? clock = null, int? maximumBodyBytes = null,
+            PrefixAffinityOptions? prefixAffinity = null)
         {
             var builder = NewBuilder();
             var health = new RecordingHealth();
@@ -1198,6 +1343,8 @@ public partial class RequestPipelineTests
                     options.OverallTimeout = overallTimeout.Value;
                 if (maximumBodyBytes.HasValue)
                     options.MaximumBodyBytes = maximumBodyBytes.Value;
+                if (prefixAffinity != null)
+                    options.PrefixAffinity = prefixAffinity;
             });
             builder.Services.AddHealthChecks();
             var app = builder.Build();
@@ -1287,13 +1434,25 @@ public partial class RequestPipelineTests
     {
         private readonly HealthState inner = new(TimeProvider.System);
         private int ttfbCount;
+        private int limitedAttempts;
+        public int LimitedAttempts => Volatile.Read(ref limitedAttempts);
+        public void AssertReleased()
+        {
+            foreach (var state in inner.GetSnapshot().Where(state => state.State == DeploymentHealth.Healthy))
+            {
+                using var attempt = inner.TryAcquire(state.DeploymentId, 1);
+                Assert.NotNull(attempt);
+            }
+        }
+
         public int TtfbCount => Volatile.Read(ref ttfbCount);
         public ConcurrentQueue<HealthOutcome> Outcomes { get; } = new();
         public void Reconcile(RoutingTable table, IReadOnlyDictionary<string, ModelHealthOverride> overrides) => inner.Reconcile(table, overrides);
         public IReadOnlyList<DeploymentHealthSnapshot> GetSnapshot() => inner.GetSnapshot();
-        public HealthAttempt? TryAcquire(string deploymentId)
+        public HealthAttempt? TryAcquire(string deploymentId, int? healthyInFlightLimit = null)
         {
-            var attempt = inner.TryAcquire(deploymentId);
+            if (healthyInFlightLimit.HasValue) Interlocked.Increment(ref limitedAttempts);
+            var attempt = inner.TryAcquire(deploymentId, healthyInFlightLimit);
             if (attempt == null)
                 return null;
             Action<HealthOutcome, string?, string?, TimeSpan?> complete = (outcome, milliseconds, retryAfter, ttfb) =>

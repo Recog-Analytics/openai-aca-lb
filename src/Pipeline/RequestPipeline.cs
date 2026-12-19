@@ -102,7 +102,8 @@ public sealed class RequestPipeline(DiscoveryState discovery, IDeploymentSelecto
         var attempts = 0;
         try
         {
-            var input = await RequestInput.ReadAsync(context, deadline.Token, options.Value.MaximumBodyBytes);
+            var input = await RequestInput.ReadAsync(context, deadline.Token, options.Value.MaximumBodyBytes,
+                options.Value.PrefixAffinity.Includes(caller.Name) ? caller.Name : null);
             if (input == null)
                 return;
             observation.RequestedModel = input.RequestedModel;
@@ -122,7 +123,7 @@ public sealed class RequestPipeline(DiscoveryState discovery, IDeploymentSelecto
             while (attempts < 3)
             {
                 deadline.Token.ThrowIfCancellationRequested();
-                var selected = pending ?? selector.Select(snapshot.Table, model.Pool!.Value, zone, tried);
+                var selected = pending ?? selector.Select(snapshot.Table, model.Pool!.Value, zone, tried, input.Affinity);
                 pending = null;
                 if (selected.Deployment == null || selected.Attempt == null)
                 {

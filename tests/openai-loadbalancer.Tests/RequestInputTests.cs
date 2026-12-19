@@ -66,6 +66,108 @@ public sealed class RequestInputTests
         Assert.Null(RequestInput.ResolveZone(new HeaderDictionary(), Caller with { Zones = [] }));
     }
 
+    internal const string PilotBody = """
+        {"model":"gpt-4o","prompt_cache_options":{"mode":"explicit","ttl":"30m"},
+         "input":[{"role":"system","content":[{"type":"input_text","text":"shared rules","prompt_cache_breakpoint":{"mode":"explicit"}}]},
+                  {"role":"user","content":"synthetic visit"}],
+         "text":{"format":{"type":"json_schema","name":"result","schema":{"type":"object","properties":{"answer":{"type":"string"}}},"strict":true}},
+         "tools":[{"type":"function","name":"lookup","parameters":{"type":"object"}}],
+         "stream":false,"metadata":{"run":"different each time"},"prompt_cache_key":"ignored"}
+        """;
+
+    internal static async Task<RequestInput> ReadPilotAsync(string body = PilotBody, string path = "/v1/responses",
+        string? caller = "synthetic", string method = "POST")
+    {
+        var context = Context(path, body);
+        context.Request.Method = method;
+        return Assert.IsType<RequestInput>(await RequestInput.ReadAsync(context, CancellationToken.None, affinityCaller: caller));
+    }
+
+    [Fact]
+    public async Task ExplicitSystemPrefixIgnoresUserTextAndDynamicFieldsAndPreservesBody()
+    {
+        var original = await ReadPilotAsync();
+        var changed = await ReadPilotAsync(PilotBody.Replace("synthetic visit", "longer synthetic transcript")
+            .Replace("different each time", "other").Replace("ignored", "other-key").Replace("30m", "5m")
+            .Replace("false", "true").Replace("gpt-4o", "alias"), "/openai/v1/responses");
+        Assert.Equal(Rank(original), Rank(changed));
+        var parts = await ReadPilotAsync(PilotBody.Replace("\"synthetic visit\"", """[{"type":"input_text","text":"other"}]"""));
+        Assert.Equal(Rank(original), Rank(parts));
+        using var expected = JsonDocument.Parse(PilotBody.Replace("gpt-4o", "physical-model"));
+        using var actual = JsonDocument.Parse(original.BodyFor(Backend()));
+        Assert.True(JsonElement.DeepEquals(expected.RootElement, actual.RootElement));
+        Assert.Equal(PilotBody, Encoding.UTF8.GetString(original.Body));
+    }
+
+    [Fact]
+    public async Task PlainUserStringAndSchemaWithoutToolsPreferTheSamePeerAcrossSyntheticVisits()
+    {
+        const string body = """
+            {"model":"shared","prompt_cache_options":{"mode":"explicit","ttl":"30m"},
+             "input":[{"role":"system","content":[{"type":"input_text","text":"shared rules",
+                       "prompt_cache_breakpoint":{"mode":"explicit"}}]},{"role":"user","content":"visit one"}],
+             "text":{"format":{"type":"json_schema","name":"result","schema":{"type":"object","properties":{}},"strict":true}}}
+            """;
+        var first = Rank(await ReadPilotAsync(body));
+        Assert.Equal(first, Rank(await ReadPilotAsync(body.Replace("visit one", "visit two"))));
+        Assert.NotEqual(first, Rank(await ReadPilotAsync(body.Replace("result", "other_result"))));
+    }
+
+    [Fact]
+    public async Task SystemSchemaFunctionCallerZoneAndResolvedPoolAffectRanking()
+    {
+        var input = await ReadPilotAsync();
+        var rank = Rank(input);
+        foreach (var field in new[] { "shared rules", "answer", "lookup" })
+            Assert.NotEqual(rank, Rank(await ReadPilotAsync(PilotBody.Replace(field, "different"))));
+        Assert.NotEqual(rank, Rank(await ReadPilotAsync(caller: "other")));
+        Assert.NotEqual(rank, Rank(input, zone: "global"));
+        Assert.NotEqual(rank, Rank(input, new(PoolKind.Deployment, "other")));
+        Assert.NotEqual(rank, Rank(input, new(PoolKind.Model, "physical-model")));
+    }
+
+    private static string[] Rank(RequestInput input, RoutingPool? pool = null, string zone = "eu")
+    {
+        var peers = Enumerable.Range(0, 12).Select(i => Backend() with { AccountId = $"/accounts/{i}" }).ToArray();
+        return Assert.IsType<PrefixAffinity>(input.Affinity).Rank(peers, pool ?? new(PoolKind.Deployment, "physical-model"), zone)
+            .Select(peer => peer.Id).ToArray();
+    }
+
+    [Fact]
+    public async Task OnlyOptedInResponsesPostsCanUseAffinity()
+    {
+        Assert.Null((await ReadPilotAsync(caller: null)).Affinity);
+        Assert.Null((await ReadPilotAsync(method: "GET")).Affinity);
+        Assert.Null((await ReadPilotAsync(path: "/openai/v1/chat/completions")).Affinity);
+        Assert.Null((await ReadPilotAsync(path: "/v1/responses/other")).Affinity);
+        Assert.Null((await ReadPilotAsync(path: "/openai/deployments/gpt-4o/responses")).Affinity);
+    }
+
+    [Theory]
+    [InlineData("prompt_cache_options", "other")]
+    [InlineData("\"explicit\",\"ttl\"", "\"implicit\",\"ttl\"")]
+    [InlineData("prompt_cache_breakpoint", "other")]
+    [InlineData(",\"prompt_cache_breakpoint\":{\"mode\":\"explicit\"}", "")]
+    [InlineData("\"mode\":\"explicit\"}", "\"mode\":\"implicit\"}")]
+    [InlineData("\"mode\":\"explicit\"}", "\"mode\":null}")]
+    [InlineData("\"mode\":\"explicit\"}", "\"mode\":\"implicit\",\"mode\":\"explicit\"}")]
+    [InlineData("\"role\":\"system\"", "\"role\":\"user\",\"role\":\"system\"")]
+    [InlineData("\"system\"", "\"user\"")]
+    [InlineData("input_text", "input_image")]
+    [InlineData("shared rules", "")]
+    [InlineData("}}]}", "}},{\"type\":\"input_text\",\"text\":\"after\"}]}")]
+    [InlineData("\"user\"", "\"system\"")]
+    [InlineData("\"synthetic visit\"", "[{\"type\":\"input_text\",\"text\":\"other\",\"prompt_cache_breakpoint\":{\"mode\":\"explicit\"}}]")]
+    [InlineData("\"metadata\"", "\"instructions\"")]
+    [InlineData("\"function\"", "\"web_search\"")]
+    [InlineData("\"json_schema\"", "\"unknown\"")]
+    public async Task UnsafeOrAmbiguousPrefixFallsBackWithoutRejectingRequest(string before, string after)
+    {
+        var body = PilotBody.Replace(before, after);
+        Assert.NotEqual(PilotBody, body);
+        Assert.Null((await ReadPilotAsync(body)).Affinity);
+    }
+
     [Theory]
     [InlineData("/v1/chat/completions")]
     [InlineData("/openai/v1/responses")]

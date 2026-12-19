@@ -16,7 +16,8 @@ public sealed class RequestInput
     private readonly string originalPath;
     private readonly bool v1;
 
-    private RequestInput(string requestedModel, bool streaming, int? maxOutputTokens, byte[] body, string path, bool v1)
+    private RequestInput(string requestedModel, bool streaming, int? maxOutputTokens, byte[] body, string path, bool v1,
+        PrefixAffinity? affinity)
     {
         RequestedModel = requestedModel;
         Streaming = streaming;
@@ -24,12 +25,14 @@ public sealed class RequestInput
         Body = body;
         originalPath = path;
         this.v1 = v1;
+        Affinity = affinity;
     }
 
     public string RequestedModel { get; }
     public bool Streaming { get; }
     public int? MaxOutputTokens { get; }
     public byte[] Body { get; }
+    public PrefixAffinity? Affinity { get; }
 
     public static string OperationFor(string path)
     {
@@ -117,7 +120,7 @@ public sealed class RequestInput
     }
 
     public static async Task<RequestInput?> ReadAsync(HttpContext context, CancellationToken cancellationToken,
-        int maximumBodyBytes = DefaultMaximumBodyBytes)
+        int maximumBodyBytes = DefaultMaximumBodyBytes, string? affinityCaller = null)
     {
         if (context.Request.ContentLength > maximumBodyBytes)
         {
@@ -171,6 +174,7 @@ public sealed class RequestInput
         var body = buffered.ToArray();
         var streaming = false;
         int? maxOutputTokens = null;
+        PrefixAffinity? affinity = null;
         try
         {
             if (body.Length != 0)
@@ -192,6 +196,9 @@ public sealed class RequestInput
                         var names = new HashSet<string>(StringComparer.Ordinal);
                         foreach (var property in json.RootElement.EnumerateObject())
                             if (!names.Add(property.Name)) model = null;
+                        if (affinityCaller != null && model != null && HttpMethods.IsPost(context.Request.Method) &&
+                            path is "/v1/responses" or "/openai/v1/responses")
+                            affinity = PrefixAffinity.Create(json.RootElement, affinityCaller);
                     }
                 }
             }
@@ -205,7 +212,7 @@ public sealed class RequestInput
             context.Response.StatusCode = StatusCodes.Status400BadRequest;
             return null;
         }
-        return new RequestInput(model, streaming, maxOutputTokens, body, path, isV1);
+        return new RequestInput(model, streaming, maxOutputTokens, body, path, isV1, affinity);
     }
 
     public byte[] BodyFor(Deployment deployment)
