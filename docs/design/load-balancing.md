@@ -122,28 +122,32 @@ candidates = deployments of model key
            − Disabled, Open, Throttled, already tried in this request
 
 order:  tier 0 healthy → tier 1 healthy → tier 2 healthy → degraded (any tier, by tier)
-pick:   first non-empty group, weighted random by weight unless the prefix pilot applies
+pick:   first non-empty group, weighted random by weight unless an enabled prefix preference applies
 probe:  5% of requests pick a degraded deployment first, if one exists
 none:   429 with the shortest remaining Retry-After if any candidate is Throttled, else 503
 ```
 
 ### Optional prefix preference
 
-The [default-off pilot](../../README.md#optional-responses-prefix-affinity-pilot) runs after authentication,
-zone authorization, model resolution, health filtering and tier selection. Degraded and half-open probe
-lotteries and retries retain weighted random selection. The pilot never changes the request sent to Azure.
+[Prefix affinity](../../README.md#prefix-affinity) defaults to off. Observation leaves the weighted draw,
+health acquisition and probe lotteries unchanged. After the first successful selection the selector can rank
+the same list of two or more healthy peers in the chosen tier. It never requests another snapshot or
+reservation for comparison. Singletons, degraded or half-open probes and retries have no preference.
+The request and its existing rewrites stay the same.
 
-For supported requests the proxy incrementally hashes length-prefixed UTF-8 fields with SHA-256. It reads
-only the authenticated caller name, the original JSON bytes of `text.format`, function tools and each system
-text part through the marker. Different JSON encodings can yield different preferences. User text, metadata, caller-provided
-cache keys and TTL never contribute. The digest stays in request memory. There is no prefix table or cache log.
+For a supported system breakpoint the proxy incrementally hashes length-prefixed UTF-8 fields with SHA-256.
+It uses the original JSON bytes of `text.format` or `response_format`, function tools and each system text
+part through the marker. Different JSON encodings can yield different preferences. Caller identity, user
+text, metadata, caller-provided cache keys, cache mode and TTL never contribute. The digest stays in request
+memory. Only enabled mode checks whether the first unsigned big-endian 32 bits modulo 100 fall below
+the rollout percentage. Thus changing the replica, zone or deployment cannot change rollout membership.
 
 Scope the digest to the authorized zone and resolved pool kind and name. For each eligible peer, hash this
 seed with its model name, version and full ARM deployment ID. Deployment names and ARM IDs use invariant
 uppercase. A model change in a deployment-name pool affects only the changed peer's score. Rank by ascending
 `-log(U) / Weight` with `U` from the hash in (0, 1), breaking ties by full ARM ID.
 
-Reserve the first healthy peer below `ceil(TierConcurrency × Weight / total eligible tier weight)`, at least one.
+For enabled prefixes in the rollout, reserve the first healthy peer below `ceil(TierConcurrency × Weight / total eligible tier weight)`, at least one.
 The health lock covers the check and reservation. All attempts count until their health outcome or disposal,
 including successful streams through their last chunk. Discovery retains counts for surviving entries. Late
 completions release only their original entry. If every share is full, use the normal weighted lottery within

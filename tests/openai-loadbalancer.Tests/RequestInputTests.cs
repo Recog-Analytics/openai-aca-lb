@@ -66,7 +66,7 @@ public sealed class RequestInputTests
         Assert.Null(RequestInput.ResolveZone(new HeaderDictionary(), Caller with { Zones = [] }));
     }
 
-    internal const string PilotBody = """
+    internal const string ResponsesBody = """
         {"model":"gpt-4o","prompt_cache_options":{"mode":"explicit","ttl":"30m"},
          "input":[{"role":"system","content":[{"type":"input_text","text":"shared rules","prompt_cache_breakpoint":{"mode":"explicit"}}]},
                   {"role":"user","content":"synthetic visit"}],
@@ -75,28 +75,95 @@ public sealed class RequestInputTests
          "stream":false,"metadata":{"run":"different each time"},"prompt_cache_key":"ignored"}
         """;
 
-    internal static async Task<RequestInput> ReadPilotAsync(string body = PilotBody, string path = "/v1/responses",
-        string? caller = "synthetic", string method = "POST")
+    internal static async Task<RequestInput> ReadPrefixAsync(string body = ResponsesBody, string path = "/v1/responses",
+        bool inspect = true, string method = "POST")
     {
         var context = Context(path, body);
         context.Request.Method = method;
-        return Assert.IsType<RequestInput>(await RequestInput.ReadAsync(context, CancellationToken.None, affinityCaller: caller));
+        return Assert.IsType<RequestInput>(await RequestInput.ReadAsync(context, CancellationToken.None,
+            observation: inspect ? RequestInput.ObservePrefix(context.Request) : null));
+    }
+
+    internal const string ChatBody = """
+        {"model":"gpt-4o","prompt_cache_options":{"mode":"implicit"},
+         "messages":[{"role":"system","content":[{"type":"text","text":"shared rules"},
+                      {"type":"text","text":"second part","prompt_cache_breakpoint":{"mode":"explicit"}}]},
+                     {"role":"user","content":[{"type":"text","text":"synthetic visit"}]}],
+         "response_format":{"type":"json_schema","json_schema":{"name":"result","schema":{"type":"object"}}},
+         "tools":[{"type":"function","function":{"name":"lookup","parameters":{"type":"object"}}}]}
+        """;
+
+    [Theory]
+    [InlineData("/v1/chat/completions")]
+    [InlineData("/openai/v1/chat/completions")]
+    [InlineData("/openai/deployments/gpt-4o/chat/completions")]
+    public async Task ChatRanksSystemSchemaAndToolsAndPreservesWireShape(string path)
+    {
+        var body = path.Contains("/deployments/") ? ChatBody.Replace("\"model\":\"gpt-4o\",", "") : ChatBody;
+        var input = await ReadPrefixAsync(body, path);
+        var rank = Rank(input);
+        Assert.Equal(rank, Rank(await ReadPrefixAsync(body.Replace("synthetic visit", "other").Replace("implicit", "explicit"), path)));
+        Assert.Equal(rank, Rank(await ReadPrefixAsync(body.Replace("\"prompt_cache_options\":{\"mode\":\"implicit\"},", ""), path)));
+        foreach (var field in new[] { "shared rules", "second part", "result", "lookup" })
+            Assert.NotEqual(rank, Rank(await ReadPrefixAsync(body.Replace(field, "different"), path)));
+        if (path.Contains("/deployments/")) Assert.Same(input.Body, input.BodyFor(Backend()));
+        using var expected = JsonDocument.Parse(body.Replace("gpt-4o", "physical-model"));
+        using var actual = JsonDocument.Parse(input.BodyFor(Backend()));
+        Assert.True(JsonElement.DeepEquals(expected.RootElement, actual.RootElement));
+    }
+
+    [Theory]
+    [InlineData("/v1/responses")]
+    [InlineData("/openai/v1/responses")]
+    public async Task CacheModeDoesNotChangeRankOrRolloutForAnExplicitBoundary(string path)
+    {
+        var rank = Rank(await ReadPrefixAsync());
+        foreach (var options in new[] { "", """{"mode":"implicit"}""", """{"ttl":"30m"}""", """{"mode":"explicit"}""" })
+        {
+            var body = ResponsesBody.Replace("\"prompt_cache_options\":{\"mode\":\"explicit\",\"ttl\":\"30m\"},",
+                options == "" ? "" : $"\"prompt_cache_options\":{options},");
+            var input = await ReadPrefixAsync(body, path);
+            Assert.Equal(rank, Rank(input));
+            Assert.False(input.Affinity!.InRollout(65));
+            Assert.True(input.Affinity.InRollout(66));
+        }
+    }
+
+    [Theory]
+    [InlineData("implicit", "other")]
+    [InlineData("second part", " ")]
+    [InlineData("lookup", "\\uD800")]
+    [InlineData("\"function\":{", "\"function\":{},\"function\":{")]
+    [InlineData("\"tools\":[", "\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"lookup\"}},")]
+    [InlineData("\"parameters\":{", "\"parameters\":{\"prompt_cache_breakpoint\":{},")]
+    [InlineData("\"parameters\":{", "\"parameters\":{\"type\":\"string\",")]
+    [InlineData("\"tools\":", "\"tool_choice\":{},\"tools\":")]
+    [InlineData("\"tools\":", "\"tools2\":")]
+    [InlineData("\"text\":\"shared rules\"", "\"text\":\"shared rules\",\"prompt_cache_breakpoint\":{\"mode\":\"explicit\"}")]
+    [InlineData("\"text\":\"synthetic visit\"", "\"text\":\"synthetic visit\",\"prompt_cache_breakpoint\":{\"mode\":\"explicit\"}")]
+    public async Task AmbiguousChatSkipsAffinityWithoutChangingDeploymentRequests(string before, string after)
+    {
+        var body = ChatBody.Replace(before, after);
+        Assert.NotEqual(ChatBody, body);
+        var input = await ReadPrefixAsync(body, "/openai/deployments/gpt-4o/chat/completions");
+        Assert.Null(input.Affinity);
+        Assert.Equal(body, Encoding.UTF8.GetString(input.BodyFor(Backend())));
     }
 
     [Fact]
     public async Task ExplicitSystemPrefixIgnoresUserTextAndDynamicFieldsAndPreservesBody()
     {
-        var original = await ReadPilotAsync();
-        var changed = await ReadPilotAsync(PilotBody.Replace("synthetic visit", "longer synthetic transcript")
+        var original = await ReadPrefixAsync();
+        var changed = await ReadPrefixAsync(ResponsesBody.Replace("synthetic visit", "longer synthetic transcript")
             .Replace("different each time", "other").Replace("ignored", "other-key").Replace("30m", "5m")
             .Replace("false", "true").Replace("gpt-4o", "alias"), "/openai/v1/responses");
         Assert.Equal(Rank(original), Rank(changed));
-        var parts = await ReadPilotAsync(PilotBody.Replace("\"synthetic visit\"", """[{"type":"input_text","text":"other"}]"""));
+        var parts = await ReadPrefixAsync(ResponsesBody.Replace("\"synthetic visit\"", """[{"type":"input_text","text":"other"}]"""));
         Assert.Equal(Rank(original), Rank(parts));
-        using var expected = JsonDocument.Parse(PilotBody.Replace("gpt-4o", "physical-model"));
+        using var expected = JsonDocument.Parse(ResponsesBody.Replace("gpt-4o", "physical-model"));
         using var actual = JsonDocument.Parse(original.BodyFor(Backend()));
         Assert.True(JsonElement.DeepEquals(expected.RootElement, actual.RootElement));
-        Assert.Equal(PilotBody, Encoding.UTF8.GetString(original.Body));
+        Assert.Equal(ResponsesBody, Encoding.UTF8.GetString(original.Body));
     }
 
     [Fact]
@@ -108,19 +175,18 @@ public sealed class RequestInputTests
                        "prompt_cache_breakpoint":{"mode":"explicit"}}]},{"role":"user","content":"visit one"}],
              "text":{"format":{"type":"json_schema","name":"result","schema":{"type":"object","properties":{}},"strict":true}}}
             """;
-        var first = Rank(await ReadPilotAsync(body));
-        Assert.Equal(first, Rank(await ReadPilotAsync(body.Replace("visit one", "visit two"))));
-        Assert.NotEqual(first, Rank(await ReadPilotAsync(body.Replace("result", "other_result"))));
+        var first = Rank(await ReadPrefixAsync(body));
+        Assert.Equal(first, Rank(await ReadPrefixAsync(body.Replace("visit one", "visit two"))));
+        Assert.NotEqual(first, Rank(await ReadPrefixAsync(body.Replace("result", "other_result"))));
     }
 
     [Fact]
-    public async Task SystemSchemaFunctionCallerZoneAndResolvedPoolAffectRanking()
+    public async Task SystemSchemaFunctionZoneAndResolvedPoolAffectRanking()
     {
-        var input = await ReadPilotAsync();
+        var input = await ReadPrefixAsync();
         var rank = Rank(input);
         foreach (var field in new[] { "shared rules", "answer", "lookup" })
-            Assert.NotEqual(rank, Rank(await ReadPilotAsync(PilotBody.Replace(field, "different"))));
-        Assert.NotEqual(rank, Rank(await ReadPilotAsync(caller: "other")));
+            Assert.NotEqual(rank, Rank(await ReadPrefixAsync(ResponsesBody.Replace(field, "different"))));
         Assert.NotEqual(rank, Rank(input, zone: "global"));
         Assert.NotEqual(rank, Rank(input, new(PoolKind.Deployment, "other")));
         Assert.NotEqual(rank, Rank(input, new(PoolKind.Model, "physical-model")));
@@ -134,18 +200,20 @@ public sealed class RequestInputTests
     }
 
     [Fact]
-    public async Task OnlyOptedInResponsesPostsCanUseAffinity()
+    public async Task OnlySupportedPostsCanUseAffinity()
     {
-        Assert.Null((await ReadPilotAsync(caller: null)).Affinity);
-        Assert.Null((await ReadPilotAsync(method: "GET")).Affinity);
-        Assert.Null((await ReadPilotAsync(path: "/openai/v1/chat/completions")).Affinity);
-        Assert.Null((await ReadPilotAsync(path: "/v1/responses/other")).Affinity);
-        Assert.Null((await ReadPilotAsync(path: "/openai/deployments/gpt-4o/responses")).Affinity);
+        Assert.Null((await ReadPrefixAsync(inspect: false)).Affinity);
+        Assert.Null((await ReadPrefixAsync(method: "GET")).Affinity);
+        Assert.Null((await ReadPrefixAsync(path: "/openai/v1/chat/completions")).Affinity);
+        Assert.Null((await ReadPrefixAsync(path: "/v1/responses/other")).Affinity);
+        Assert.Null((await ReadPrefixAsync(path: "/openai/deployments/gpt-4o/responses")).Affinity);
+        Assert.Null((await ReadPrefixAsync(ChatBody, "/v1/chat/completions/other")).Affinity);
+        Assert.Null((await ReadPrefixAsync(ChatBody, "/openai/deployments/a/b/chat/completions")).Affinity);
+        Assert.Null((await ReadPrefixAsync(ChatBody, "/openai/deployments/a/chat/completions", method: "PUT")).Affinity);
     }
 
     [Theory]
     [InlineData("prompt_cache_options", "other")]
-    [InlineData("\"explicit\",\"ttl\"", "\"implicit\",\"ttl\"")]
     [InlineData("prompt_cache_breakpoint", "other")]
     [InlineData(",\"prompt_cache_breakpoint\":{\"mode\":\"explicit\"}", "")]
     [InlineData("\"mode\":\"explicit\"}", "\"mode\":\"implicit\"}")]
@@ -163,9 +231,9 @@ public sealed class RequestInputTests
     [InlineData("\"json_schema\"", "\"unknown\"")]
     public async Task UnsafeOrAmbiguousPrefixFallsBackWithoutRejectingRequest(string before, string after)
     {
-        var body = PilotBody.Replace(before, after);
-        Assert.NotEqual(PilotBody, body);
-        Assert.Null((await ReadPilotAsync(body)).Affinity);
+        var body = ResponsesBody.Replace(before, after);
+        Assert.NotEqual(ResponsesBody, body);
+        Assert.Null((await ReadPrefixAsync(body)).Affinity);
     }
 
     [Theory]

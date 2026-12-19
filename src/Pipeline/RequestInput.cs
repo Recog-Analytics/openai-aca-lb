@@ -5,6 +5,7 @@ using System.Text.Json;
 using System.Text.Json.Nodes;
 using Microsoft.AspNetCore.Http.Features;
 using openai_loadbalancer.Discovery;
+using openai_loadbalancer.Operations;
 using openai_loadbalancer.Routing;
 
 namespace openai_loadbalancer.Pipeline;
@@ -66,6 +67,18 @@ public sealed class RequestInput
         };
     }
 
+    public static PrefixAffinityObservation? ObservePrefix(HttpRequest request)
+    {
+        if (!HttpMethods.IsPost(request.Method)) return null;
+        var path = request.Path.Value ?? "";
+        if (path is "/v1/responses" or "/openai/v1/responses") return new("responses");
+        if (path is "/v1/chat/completions" or "/openai/v1/chat/completions") return new("chat.completions");
+        if (path.StartsWith(DeploymentPrefix, StringComparison.Ordinal) &&
+            path[DeploymentPrefix.Length..].Split('/') is [{ Length: > 0 }, "chat", "completions"])
+            return new("chat.completions");
+        return null;
+    }
+
     public static string? ApiVersionFor(IQueryCollection query) =>
         query.TryGetValue("api-version", out var values) && values.Count == 1 && values[0] is { Length: >= 1 and <= 32 } version &&
         version.All(character => char.IsAsciiLetterOrDigit(character) || character is '.' or '-') ? version : null;
@@ -120,7 +133,7 @@ public sealed class RequestInput
     }
 
     public static async Task<RequestInput?> ReadAsync(HttpContext context, CancellationToken cancellationToken,
-        int maximumBodyBytes = DefaultMaximumBodyBytes, string? affinityCaller = null)
+        int maximumBodyBytes = DefaultMaximumBodyBytes, PrefixAffinityObservation? observation = null)
     {
         if (context.Request.ContentLength > maximumBodyBytes)
         {
@@ -196,9 +209,18 @@ public sealed class RequestInput
                         var names = new HashSet<string>(StringComparer.Ordinal);
                         foreach (var property in json.RootElement.EnumerateObject())
                             if (!names.Add(property.Name)) model = null;
-                        if (affinityCaller != null && model != null && HttpMethods.IsPost(context.Request.Method) &&
-                            path is "/v1/responses" or "/openai/v1/responses")
-                            affinity = PrefixAffinity.Create(json.RootElement, affinityCaller);
+                    }
+                    if (observation != null && model != null)
+                    {
+                        try
+                        {
+                            affinity = PrefixAffinity.Create(json.RootElement, observation);
+                        }
+                        catch (InvalidOperationException)
+                        {
+                            // Malformed Unicode in optional definitions must not invalidate an otherwise routable body.
+                            observation.Coverage = "unsupported";
+                        }
                     }
                 }
             }
