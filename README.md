@@ -33,6 +33,7 @@ Configure discovery through appsettings or environment variables:
 | `Azure__Credential` | `ManagedIdentity` (default), or `Fake` in Development only. |
 | `AZURE_CLIENT_ID` | User-assigned managed identity client ID. Omit for a system-assigned identity. |
 | `APPLICATIONINSIGHTS_CONNECTION_STRING` | Azure Monitor export destination. |
+| `Operations__PrefixAffinityConnectionString` | Optional [dedicated observation destination](#prefix-affinity-observations). |
 | `Operations__SlackWebhookUrl` | Optional HTTPS Slack webhook. An empty value disables alerts. |
 
 Supply at least one scope and both file paths. Relative paths resolve against the application content root.
@@ -233,36 +234,84 @@ When only eligible untried throttled deployments remain, the proxy waits once if
 Otherwise it returns 429 with the shortest `Retry-After`. With no available or throttled candidate, it returns 503.
 Clients should still handle terminal errors and rate limits.
 
-### Optional Responses prefix affinity pilot
+### Prefix affinity
 
-The pilot is **off by default**. Use a dedicated authenticated caller for isolated synthetic traffic.
-Only opt in a service that keeps all visit data, identifiers and other variable content out of the system
-prefix, output schema and tool definitions. The proxy checks their structure and cannot verify their content.
-Keep shared service identities out of the pilot.
+The default is **off**. Authentication, allowed zones, model and version resolution, deployment pools, tier
+priority, weights, health checks, probes and retries keep their existing rules. No caller opt-in or extra
+client header is needed. The proxy never inserts cache options or breakpoints.
 
 | Startup setting | Default | Effect |
 | --- | --- | --- |
-| `RequestPipeline__PrefixAffinity__Enabled` | `false` | Enables the pilot for allowlisted callers only. |
-| `RequestPipeline__PrefixAffinity__Callers__0`, `__1`, … | Empty | Exact, case-sensitive caller names from the callers file. An empty list opts nobody in. |
-| `RequestPipeline__PrefixAffinity__TierConcurrency` | `8` | Positive integer split across eligible peers by effective weight, rounded up per peer. |
+| `RequestPipeline__PrefixAffinity__Mode` | `off` | `off` skips inspection. `observe` measures every supported POST without changing routing. `enabled` allows a preference for eligible prefixes in the rollout. |
+| `RequestPipeline__PrefixAffinity__RolloutPercent` | `100` | Integer 0–100. Only `enabled` uses this stable percentage of prefixes. |
+| `RequestPipeline__PrefixAffinity__TierConcurrency` | `8` | Positive soft limit shared across healthy peers by effective weight, rounded up per peer. |
 
-Only `POST /openai/v1/responses` and `POST /v1/responses` with `prompt_cache_options.mode=explicit` qualify.
-The first input must be a single system message with nonempty `input_text` parts. The last part must carry the
-only `prompt_cache_breakpoint`, exactly `{"mode":"explicit"}`. Subsequent messages must be user text (strings or
-unmarked `input_text` arrays). The pilot supports `text.format` for JSON schema, JSON object or text and
-optional function tools. Unsupported requests follow normal routing. No new request headers are needed.
+Supported POST paths are `/v1/responses`, `/openai/v1/responses`, `/v1/chat/completions`,
+`/openai/v1/chat/completions` and `/openai/deployments/{deployment}/chat/completions`. The first
+`input` or `messages` item must be a system message with nonempty `input_text` (Responses) or `text`
+(Chat) parts. Only the last part can carry `"prompt_cache_breakpoint":{"mode":"explicit"}`.
+`prompt_cache_options.mode` can be `explicit`, `implicit` or omitted (implicit). Remaining messages must
+be unmarked user text. Supported output formats include text, JSON object and JSON schema. Tools must
+be unambiguous function definitions. Unsupported shapes stay on the ordinary path.
 
-On healthy first attempts, repeated prefixes prefer the same deployment within the selected tier.
-Busy peers yield to other peers there. If all exceed their shares, selection returns to weighted random
-in that tier. This soft limit measures local concurrent attempts across callers. It cannot measure fleet
-load, available tokens or actual cache contents. See the [selection design](docs/design/load-balancing.md#6-selection).
+For the shared production observation, use **`observe`, `0`, `8`**. Keep `enabled` behind separate approval.
+Remove legacy `Enabled` and `Callers` settings. They cannot activate affinity, and combining them with
+`enabled` fails startup validation. To roll back, set mode to `off`, leave rollout at zero and restart
+all replicas. There is no prefix store to clear. See the [selection design](docs/design/load-balancing.md#optional-prefix-preference)
+and [observation readout](#prefix-affinity-observations).
 
-For a trial, configure the dedicated caller, enable the pilot and restart the isolated replicas. Compare matched
-cold starts, sequential calls, bursts and sustained runs with the flag off and on. Use `x-lb-deployment`,
-`x-lb-region`, `x-lb-attempts` and the existing attempt records (tier, retry reason and backend request ID)
-to correlate provider cache reads and writes with routing. Compare distribution, p95 latency, errors, 429s and
-PAYG cost separately from output length. Keep prompts, identifiers and routing digests out of telemetry.
-To roll back, set `Enabled` to `false` and restart all pilot replicas. No affinity state needs clearing.
+### Prefix affinity observations
+
+For durable observations, set `Operations__PrefixAffinityConnectionString` to the dedicated workspace-based
+Application Insights connection string. Use Entra-only ingestion with the load balancer's existing managed
+identity and Monitoring Metrics Publisher scoped to that component. Leave `APPLICATIONINSIGHTS_CONNECTION_STRING`
+unset for this rollout. It exports general logs and metrics separately. Set `APPLICATIONINSIGHTS_STATSBEAT_DISABLED`
+and `APPLICATIONINSIGHTS_SDKSTATS_DISABLED` to `true` to opt out of exporter diagnostics.
+
+The private logger writes single-line JSON console events with fields under `State`. In active modes it can
+also send just these events to `AppTraces` in bounded, best-effort batches without local disk retries.
+`PrefixAffinityConfiguration` reports mode, rollout, concurrency and `Export` at startup. `console` means no
+dedicated exporter, `unavailable` means initialization failed and `azure_monitor` means it initialized.
+Confirm ingestion by finding that startup row and recent observations in the dedicated component.
+Missing rows or exporter failures do not imply zero traffic.
+
+`PrefixAffinityObservation` covers completed, authenticated and zone-authorized target POSTs, including
+unmarked requests. `Coverage` describes the request shape (`eligible`, `unmarked`, `unsupported`, `ambiguous`
+or `invalid`). `Model` is a resolved model and version or `unknown`. `ActualRegion` and `Tier` describe the
+first selection, even after retries. `Choice` compares deployments, so `different` can occur within one region.
+`unavailable` means there was no comparison, including lone peers and probes. `Applied` means a preference
+reserved a slot. It must always be false in observe. Status, outcome and latency cover the entire request,
+including streaming. `Had429` includes retried throttles and final 429s.
+
+For the 21 December review, scope the workspace query to the dedicated component and set the UTC window
+to the observed revision's serving interval. Check startup settings first.
+
+```kusto
+AppTraces
+| where TimeGenerated >= datetime(2026-12-19)
+| where Properties.EventName == "PrefixAffinityConfiguration"
+| summarize Starts=count(), LastSeen=max(TimeGenerated) by Mode=tostring(Properties.Mode),
+    Rollout=toint(Properties.RolloutPercent), Concurrency=toint(Properties.TierConcurrency), Export=tostring(Properties.Export)
+```
+
+```kusto
+AppTraces
+| where TimeGenerated >= datetime(2026-12-19) and TimeGenerated < datetime(2026-12-22)
+| where Properties.EventName == "PrefixAffinityObservation" and Properties.Mode == "observe"
+| extend p=Properties
+| summarize Requests=count(), Comparable=countif(tostring(p.Choice) in ("same", "different")),
+    Different=countif(p.Choice == "different"), Applied=countif(tobool(p.Applied)),
+    Retried=countif(toint(p.Attempts) > 1), Any429=countif(tobool(p.Had429)),
+    Final429=countif(toint(p.Status) == 429), Errors=countif(toint(p.Status) >= 400 or p.Outcome == "failure"),
+    P95ms=percentile(tolong(p.LatencyMs), 95)
+    by Api=tostring(p.Api), Model=tostring(p.Model), CacheMode=tostring(p.CacheMode),
+       Coverage=tostring(p.Coverage), Tier=toint(p.Tier), Actual=tostring(p.ActualRegion), Preferred=tostring(p.PreferredRegion)
+| order by Requests desc
+```
+
+Divide eligible requests by all target requests for coverage, and different choices by comparable requests for
+potential movement. The theoretical preference ignores available concurrency. It cannot establish cache hits,
+savings or the effect of enabling routing. No caller, input, cache key, digest or request identifier is exported.
 
 ### Deadlines
 

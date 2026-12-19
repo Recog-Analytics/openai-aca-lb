@@ -4,7 +4,8 @@ using openai_loadbalancer.Routing;
 
 namespace openai_loadbalancer.Pipeline;
 
-public sealed record SelectionResult(Deployment? Deployment, HealthAttempt? Attempt, TimeSpan? RetryAfter);
+public sealed record SelectionResult(Deployment? Deployment, HealthAttempt? Attempt, TimeSpan? RetryAfter,
+    Deployment? Preferred = null, bool Applied = false);
 
 public interface IDeploymentSelector
 {
@@ -26,7 +27,7 @@ public sealed class DeploymentSelector(IHealthState health, ISelectionRandom? ra
     IOptions<RequestPipelineOptions>? options = null) : IDeploymentSelector
 {
     private readonly ISelectionRandom random = random ?? new SelectionRandom();
-    private readonly int tierConcurrency = (options?.Value.PrefixAffinity ?? new()).TierConcurrency;
+    private readonly PrefixAffinityOptions settings = options?.Value.PrefixAffinity ?? new();
 
     public SelectionResult Select(RoutingTable table, RoutingPool pool, string zone, IReadOnlySet<string> tried,
         PrefixAffinity? affinity = null)
@@ -58,22 +59,30 @@ public sealed class DeploymentSelector(IHealthState health, ISelectionRandom? ra
             var tier = group.Min(deployment => deployment.Tier);
             var peers = group.Where(deployment => deployment.Tier == tier).ToArray();
             // Preserve the usual lottery for degraded and half-open probes and all retries.
-            if (affinity != null && triedIds.Count == 0 && peers.Length > 1 &&
-                peers.All(peer => states[peer.Id].State == DeploymentHealth.Healthy))
+            var preference = affinity != null && settings.Mode != "off" && triedIds.Count == 0 && peers.Length > 1 &&
+                peers.All(peer => states[peer.Id].State == DeploymentHealth.Healthy) ? affinity : null;
+            Deployment? preferred = null;
+            if (preference != null && settings.AppliesTo(preference))
             {
+                var ranked = preference.Rank(peers, pool, zone);
+                preferred = ranked[0];
                 var weight = peers.Sum(peer => (double)peer.Weight);
-                foreach (var peer in affinity.Rank(peers, pool, zone))
+                foreach (var peer in ranked)
                 {
-                    var limit = Math.Max(1, (int)Math.Ceiling(tierConcurrency * (double)peer.Weight / weight));
+                    var limit = Math.Max(1, (int)Math.Ceiling(settings.TierConcurrency * (double)peer.Weight / weight));
                     if (health.TryAcquire(peer.Id, limit) is { } reserved)
-                        return new(peer, reserved, null);
+                        return new(peer, reserved, null, preferred, Applied: true);
                 }
                 // The limit is soft. Saturation alone must never spill traffic into a higher tier.
             }
             var deployment = Pick(peers);
             var attempt = health.TryAcquire(deployment.Id);
             if (attempt != null)
-                return new(deployment, attempt, null);
+            {
+                // In observe, inspect the exact peers only after the normal lottery and successful acquisition.
+                preferred ??= preference?.Rank(peers, pool, zone)[0];
+                return new(deployment, attempt, null, preferred);
+            }
             // Another request can claim a half-open probe after the snapshot. Try each remaining ID at most once.
             rejected.Add(deployment.Id);
         }

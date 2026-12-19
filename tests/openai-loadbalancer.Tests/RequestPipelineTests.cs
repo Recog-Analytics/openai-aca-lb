@@ -18,6 +18,8 @@ using openai_loadbalancer.Health;
 using openai_loadbalancer.Pipeline;
 using openai_loadbalancer.Operations;
 using openai_loadbalancer.Routing;
+using OpenTelemetry;
+using OpenTelemetry.Logs;
 
 namespace openai_loadbalancer.Tests;
 
@@ -26,7 +28,7 @@ public partial class RequestPipelineTests
     private const string Model = "gpt-4o@2024-11-20";
     private const string Key = "lbk_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
     private const string Path = "/openai/deployments/" + Model + "/chat/completions?api-version=2024-10-21";
-    private static readonly PrefixAffinityOptions Pilot = new() { Enabled = true, Callers = ["integration-caller"], TierConcurrency = 2 };
+    private static readonly PrefixAffinityOptions EnabledAffinity = new() { Mode = "enabled", TierConcurrency = 2 };
 
     [Theory]
     [InlineData(false)]
@@ -372,48 +374,60 @@ public partial class RequestPipelineTests
     }
 
     [Theory]
-    [InlineData(null)]
-    [InlineData("0")]
-    [InlineData("5")]
-    public void PrefixAffinityConfigurationDefaultsOffAndRequiresPositiveTierConcurrency(string? concurrency)
+    [InlineData(false)]
+    [InlineData(true)]
+    public void PrefixAffinityDefaultsOffEvenWithLegacyPilotSettings(bool legacy)
     {
-        var settings = new Dictionary<string, string?>();
-        if (concurrency != null)
-        {
-            settings["RequestPipeline:PrefixAffinity:Enabled"] = "true";
-            settings["RequestPipeline:PrefixAffinity:Callers:0"] = "synthetic";
-            settings["RequestPipeline:PrefixAffinity:TierConcurrency"] = concurrency;
-        }
-        var configuration = new ConfigurationBuilder().AddInMemoryCollection(settings).Build();
-        using var services = new ServiceCollection().AddRequestPipeline(configuration).BuildServiceProvider();
-        var options = services.GetRequiredService<IOptions<RequestPipelineOptions>>();
-        if (concurrency == "0")
-        {
-            Assert.Throws<OptionsValidationException>(() => options.Value);
-            return;
-        }
-        var pilot = options.Value.PrefixAffinity;
-        Assert.Equal(concurrency != null, pilot.Enabled);
-        Assert.Equal(concurrency != null, pilot.Includes("synthetic"));
-        Assert.False(pilot.Includes("other"));
-        Assert.Equal(concurrency == null ? 8 : 5, pilot.TierConcurrency);
+        var settings = legacy ? AffinitySettings(("Enabled", "true"), ("Callers:0", "synthetic")) : AffinitySettings();
+        Assert.Equal("off", settings.Mode);
+        Assert.Equal(100, settings.RolloutPercent);
+        Assert.Equal(8, settings.TierConcurrency);
     }
 
     [Theory]
-    [InlineData(false, "integration-caller", false)]
-    [InlineData(true, null, false)]
-    [InlineData(true, "Integration-caller", false)]
-    [InlineData(true, "integration-caller", true)]
-    public async Task PrefixAffinityRequiresBothEnablementAndExactCallerOptIn(bool enabled, string? caller, bool active)
+    [InlineData("Mode", "true")]
+    [InlineData("Mode", "2")]
+    [InlineData("Mode", "")]
+    [InlineData("Enabled", "true")]
+    [InlineData("Callers:0", "synthetic")]
+    [InlineData("RolloutPercent", "-1")]
+    [InlineData("RolloutPercent", "101")]
+    [InlineData("RolloutPercen", "0")]
+    [InlineData("TierConcurrency", "0")]
+    public void InvalidOrStaleSettingsCannotEnableAffinity(string key, string value)
     {
-        var settings = new PrefixAffinityOptions { Enabled = enabled, Callers = caller == null ? [] : [caller] };
+        Assert.Throws<OptionsValidationException>(() => key == "Mode"
+            ? AffinitySettings((key, value)) : AffinitySettings(("Mode", "enabled"), (key, value)));
+    }
+
+    private static PrefixAffinityOptions AffinitySettings(params (string Key, string Value)[] values)
+    {
+        var configuration = new ConfigurationBuilder().AddInMemoryCollection(values.ToDictionary(
+            item => "RequestPipeline:PrefixAffinity:" + item.Key, item => (string?)item.Value)).Build();
+        using var services = new ServiceCollection().AddRequestPipeline(configuration).BuildServiceProvider();
+        return services.GetRequiredService<IOptions<RequestPipelineOptions>>().Value.PrefixAffinity;
+    }
+
+    [Theory]
+    [InlineData("off", 100, false)]
+    [InlineData("observe", 0, false)]
+    [InlineData("observe", 100, false)]
+    [InlineData("enabled", 0, false)]
+    [InlineData("enabled", 65, false)]
+    [InlineData("enabled", 66, true)]
+    [InlineData("enabled", 100, true)]
+    public async Task OnlyEnabledPrefixesInTheStableRolloutReserveShares(string mode, int percent, bool active)
+    {
+        var settings = AffinitySettings(("Mode", mode), ("RolloutPercent", percent.ToString()));
         await using var server = await Server.StartAsync(context => context.Response.WriteAsync("ok"));
+        var secondKey = "lbk_" + Convert.ToBase64String(Enumerable.Repeat((byte)1, 32).ToArray()).TrimEnd('=');
         await using var proxy = await Proxy.StartAsync([
-            Source(server, "shared", account: "west"), Source(server, "shared", account: "east")], prefixAffinity: settings);
-        foreach (var transcript in new[] { "one", "two" })
+            Source(server, "shared", account: "west"), Source(server, "shared", account: "east")],
+            prefixAffinity: settings, secondKey: secondKey);
+        foreach (var (key, transcript) in new[] { (Key, "one"), (secondKey, "two") })
         {
-            using var request = Request("/openai/v1/responses", RequestInputTests.PilotBody
-                .Replace("gpt-4o", "shared").Replace("synthetic visit", transcript));
+            using var request = Request("/openai/v1/responses", RequestInputTests.ResponsesBody
+                .Replace("gpt-4o", "shared").Replace("synthetic visit", transcript), key);
             using var response = await proxy.Client.SendAsync(request);
             Assert.Equal(HttpStatusCode.OK, response.StatusCode);
         }
@@ -425,7 +439,7 @@ public partial class RequestPipelineTests
     }
 
     [Fact]
-    public async Task PilotRetriesThrottledPtuPeersBeforePaygAndKeepsExistingTelemetry()
+    public async Task EnabledAffinityRetriesThrottledPtuPeersBeforePaygAndKeepsExistingTelemetry()
     {
         var count = 0;
         await using var server = await Server.StartAsync(async context =>
@@ -441,8 +455,8 @@ public partial class RequestPipelineTests
         });
         await using var proxy = await Proxy.StartAsync([
             Source(server, "a", "ProvisionedManaged"), Source(server, "b", "ProvisionedManaged"),
-            Source(server, "foreign", "ProvisionedManaged", "eastus"), Source(server, "payg")], prefixAffinity: Pilot);
-        using var request = Request("/v1/responses", RequestInputTests.PilotBody);
+            Source(server, "foreign", "ProvisionedManaged", "eastus"), Source(server, "payg")], prefixAffinity: EnabledAffinity);
+        using var request = Request("/v1/responses", RequestInputTests.ResponsesBody);
         using var response = await proxy.Client.SendAsync(request);
         Assert.Equal(HttpStatusCode.OK, response.StatusCode);
         Assert.Equal("payg", Header(response, "x-lb-deployment"));
@@ -460,7 +474,7 @@ public partial class RequestPipelineTests
     }
 
     [Fact]
-    public async Task PilotHoldsShareUntilStreamFailsThenRestoresPreferenceWithoutRetry()
+    public async Task EnabledAffinityHoldsShareUntilStreamFailsThenRestoresPreferenceWithoutRetry()
     {
         var abort = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         await using var server = await Server.StartAsync(async context =>
@@ -478,10 +492,10 @@ public partial class RequestPipelineTests
             context.Abort();
         });
         await using var proxy = await Proxy.StartAsync([
-            Source(server, "a", "ProvisionedManaged"), Source(server, "b", "ProvisionedManaged")], prefixAffinity: Pilot);
+            Source(server, "a", "ProvisionedManaged"), Source(server, "b", "ProvisionedManaged")], prefixAffinity: EnabledAffinity);
         try
         {
-            using var request = Request("/v1/responses", RequestInputTests.PilotBody.Replace("false", "true"));
+            using var request = Request("/v1/responses", RequestInputTests.ResponsesBody.Replace("false", "true"));
             using var response = await proxy.Client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead);
             var preferred = Header(response, "x-lb-deployment");
             using var reader = new StreamReader(await response.Content.ReadAsStreamAsync());
@@ -504,7 +518,7 @@ public partial class RequestPipelineTests
 
         async Task<string> SendAsync()
         {
-            using var request = Request("/v1/responses", RequestInputTests.PilotBody);
+            using var request = Request("/v1/responses", RequestInputTests.ResponsesBody);
             using var response = await proxy.Client.SendAsync(request);
             return Header(response, "x-lb-deployment");
         }
@@ -1325,7 +1339,7 @@ public partial class RequestPipelineTests
             TimeSpan? overallTimeout = null, IRetryBudget? retryBudget = null, bool publishSnapshot = true,
             Exception? bodyReadException = null, IBackendTokenProvider? tokenProvider = null,
             RoutingOverrides? overrides = null, TimeProvider? clock = null, int? maximumBodyBytes = null,
-            PrefixAffinityOptions? prefixAffinity = null)
+            PrefixAffinityOptions? prefixAffinity = null, BaseExporter<LogRecord>? affinityExporter = null, string? secondKey = null)
         {
             var builder = NewBuilder();
             var health = new RecordingHealth();
@@ -1334,6 +1348,8 @@ public partial class RequestPipelineTests
             builder.Services.AddSingleton<IRetryBudget>(retryBudget ?? new RetryBudget(TimeProvider.System));
             builder.Services.AddSingleton<DiscoveryState>();
             builder.Services.AddRequestPipeline(builder.Configuration);
+            if (affinityExporter != null)
+                builder.Services.AddSingleton(_ => new PrefixAffinityTelemetry(prefixAffinity!, affinityExporter));
             builder.Services.AddSingleton<IBackendTokenProvider>(tokenProvider ?? new FakeTokenProvider());
             builder.Services.Configure<RequestPipelineOptions>(options =>
             {
@@ -1368,6 +1384,13 @@ public partial class RequestPipelineTests
                     KeyHashes = ["sha256:" + Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(Key))).ToLowerInvariant()]
                 }]
             };
+            if (secondKey != null)
+                callers.Callers.Add(new Caller
+                {
+                    Name = "second-caller",
+                    Zones = ["eu"],
+                    KeyHashes = ["sha256:" + Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(secondKey))).ToLowerInvariant()]
+                });
             var state = app.Services.GetRequiredService<DiscoveryState>();
             if (publishSnapshot)
                 typeof(DiscoveryState).GetMethod("Publish", BindingFlags.Instance | BindingFlags.NonPublic)!

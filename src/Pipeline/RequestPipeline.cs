@@ -12,7 +12,8 @@ namespace openai_loadbalancer.Pipeline;
 
 public sealed class RequestPipeline(DiscoveryState discovery, IDeploymentSelector selector, IRetryBudget budget,
     IBackendTokenProvider tokens, IHttpForwarder forwarder, HttpMessageInvoker transport, TimeProvider clock,
-    IOptions<RequestPipelineOptions> options, ILogger<RequestPipeline> logger, OperationsTelemetry telemetry, RequestHistory history)
+    IOptions<RequestPipelineOptions> options, ILogger<RequestPipeline> logger, OperationsTelemetry telemetry, RequestHistory history,
+    PrefixAffinityTelemetry affinityTelemetry)
 {
     private static readonly ForwarderRequestConfig ForwarderConfig = new()
     {
@@ -43,9 +44,13 @@ public sealed class RequestPipeline(DiscoveryState discovery, IDeploymentSelecto
                 context.Response.StatusCode < 400 ? "success" : "error";
             var status = observation.Status ?? context.Response.StatusCode;
             telemetry.RecordRequest(observation.Caller, observation.Model, observation.Deployment, status, outcome);
+            var latencyMs = clock.GetElapsedTime(started).TotalMilliseconds;
+            if (observation.Prefix is { } prefix)
+                affinityTelemetry.Record(prefix, observation.Model, status, outcome, latencyMs, observation.Attempts.Count,
+                    status == 429 || observation.Attempts.Any(attempt => attempt.Transformer.Status == 429));
             history.Add(new RequestRecord(Guid.NewGuid().ToString("N"), startedAt, observation.Caller,
                 observation.RequestedModel, observation.Model?.ToString(), observation.Zone, observation.Streaming,
-                status, clock.GetElapsedTime(started).TotalMilliseconds,
+                status, latencyMs,
                 observation.Attempts.Select(attempt => new RequestAttemptRecord(attempt.Deployment.DeploymentName,
                     attempt.Deployment.AccountName, attempt.Deployment.Region, attempt.Deployment.Tier,
                     attempt.Transformer.Status, attempt.Transformer.Ttfb?.TotalMilliseconds,
@@ -83,6 +88,8 @@ public sealed class RequestPipeline(DiscoveryState discovery, IDeploymentSelecto
             context.Response.StatusCode = StatusCodes.Status403Forbidden;
             return;
         }
+        if (options.Value.PrefixAffinity.Mode != "off")
+            observation.Prefix = RequestInput.ObservePrefix(context.Request);
         var timeout = options.Value.OverallTimeout;
         if (context.Request.Headers.TryGetValue("x-lb-timeout-ms", out var header))
         {
@@ -103,7 +110,7 @@ public sealed class RequestPipeline(DiscoveryState discovery, IDeploymentSelecto
         try
         {
             var input = await RequestInput.ReadAsync(context, deadline.Token, options.Value.MaximumBodyBytes,
-                options.Value.PrefixAffinity.Includes(caller.Name) ? caller.Name : null);
+                observation.Prefix);
             if (input == null)
                 return;
             observation.RequestedModel = input.RequestedModel;
@@ -143,6 +150,8 @@ public sealed class RequestPipeline(DiscoveryState discovery, IDeploymentSelecto
 
                 var deployment = selected.Deployment;
                 using var healthAttempt = selected.Attempt;
+                if (attempts == 0)
+                    observation.Prefix?.FirstChoice(deployment, selected.Preferred, selected.Applied);
                 string token;
                 try
                 {
@@ -269,6 +278,7 @@ public sealed class RequestPipeline(DiscoveryState discovery, IDeploymentSelecto
 
     private sealed class RequestObservation
     {
+        public PrefixAffinityObservation? Prefix { get; set; }
         public string? Caller { get; set; }
         public ModelKey? Model { get; set; }
         public RoutingPool? Pool { get; set; }
