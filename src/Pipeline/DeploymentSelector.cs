@@ -1,3 +1,4 @@
+using Microsoft.Extensions.Options;
 using openai_loadbalancer.Health;
 using openai_loadbalancer.Routing;
 
@@ -7,7 +8,8 @@ public sealed record SelectionResult(Deployment? Deployment, HealthAttempt? Atte
 
 public interface IDeploymentSelector
 {
-    SelectionResult Select(RoutingTable table, RoutingPool pool, string zone, IReadOnlySet<string> tried);
+    SelectionResult Select(RoutingTable table, RoutingPool pool, string zone, IReadOnlySet<string> tried,
+        PrefixAffinity? affinity = null);
 }
 
 public interface ISelectionRandom
@@ -20,11 +22,14 @@ public sealed class SelectionRandom : ISelectionRandom
     public double NextDouble() => Random.Shared.NextDouble();
 }
 
-public sealed class DeploymentSelector(IHealthState health, ISelectionRandom? random = null) : IDeploymentSelector
+public sealed class DeploymentSelector(IHealthState health, ISelectionRandom? random = null,
+    IOptions<RequestPipelineOptions>? options = null) : IDeploymentSelector
 {
     private readonly ISelectionRandom random = random ?? new SelectionRandom();
+    private readonly int tierConcurrency = (options?.Value.PrefixAffinity ?? new()).TierConcurrency;
 
-    public SelectionResult Select(RoutingTable table, RoutingPool pool, string zone, IReadOnlySet<string> tried)
+    public SelectionResult Select(RoutingTable table, RoutingPool pool, string zone, IReadOnlySet<string> tried,
+        PrefixAffinity? affinity = null)
     {
         var triedIds = new HashSet<string>(tried, StringComparer.OrdinalIgnoreCase);
         var candidates = table.GetDeployments(pool).Where(deployment =>
@@ -51,7 +56,21 @@ public sealed class DeploymentSelector(IHealthState health, ISelectionRandom? ra
             }
 
             var tier = group.Min(deployment => deployment.Tier);
-            var deployment = Pick(group.Where(deployment => deployment.Tier == tier).ToArray());
+            var peers = group.Where(deployment => deployment.Tier == tier).ToArray();
+            // Preserve the usual lottery for degraded and half-open probes and all retries.
+            if (affinity != null && triedIds.Count == 0 && peers.Length > 1 &&
+                peers.All(peer => states[peer.Id].State == DeploymentHealth.Healthy))
+            {
+                var weight = peers.Sum(peer => (double)peer.Weight);
+                foreach (var peer in affinity.Rank(peers, pool, zone))
+                {
+                    var limit = Math.Max(1, (int)Math.Ceiling(tierConcurrency * (double)peer.Weight / weight));
+                    if (health.TryAcquire(peer.Id, limit) is { } reserved)
+                        return new(peer, reserved, null);
+                }
+                // The limit is soft. Saturation alone must never spill traffic into a higher tier.
+            }
+            var deployment = Pick(peers);
             var attempt = health.TryAcquire(deployment.Id);
             if (attempt != null)
                 return new(deployment, attempt, null);

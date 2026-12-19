@@ -67,6 +67,94 @@ public class SelectionTests
         Assert.Equal(expected, result.Deployment?.DeploymentName);
     }
 
+    [Fact]
+    public async Task DeploymentPoolRankingIsStableAcrossReplicasOrderAndUnrelatedModelChanges()
+    {
+        var pool = new RoutingPool(PoolKind.Deployment, "shared");
+        var sources = Enumerable.Range(0, 8).Select(i => Source(i.ToString()) with
+        { DeploymentName = "shared", AccountId = $"/accounts/{i}" }).ToArray();
+
+        static async Task<string> Rank(DiscoveredDeployment[] sources, RoutingPool pool)
+        {
+            var fixture = new Fixture(sources);
+            var affinity = (await RequestInputTests.ReadPilotAsync()).Affinity!;
+            var peers = fixture.Table.GetDeployments(pool).ToArray();
+            return string.Concat(affinity.Rank(peers, pool, "eu").Select(peer => peer.AccountName));
+        }
+
+        // Fixed vector computed independently from the framed SHA-256 inputs.
+        Assert.Equal("67302415", await Rank(sources, pool));
+        Assert.Equal("67302415", await Rank(sources.Reverse().ToArray(), pool with { Name = "SHARED" }));
+        Assert.Equal("6732415", await Rank(sources[1..], pool));
+        sources[0] = sources[0] with { Model = Model with { Version = "other" } };
+        Assert.Equal("67324015", await Rank(sources, pool));
+        sources[0] = sources[0] with { Model = Model with { Name = "other" } };
+        Assert.Equal("67324105", await Rank(sources, pool));
+    }
+
+    [Fact]
+    public async Task ManySyntheticPrefixesFollowEffectiveWeights()
+    {
+        var fixture = new Fixture(Source("small"), Source("large"));
+        fixture.Overrides.Deployments.Add(new() { Account = "large", Deployment = "large", WeightMultiplier = 3 });
+        fixture.Refresh();
+        var peers = fixture.Table.Deployments.ToArray();
+        var small = 0;
+        for (var i = 0; i < 2000; i++)
+        {
+            var input = await RequestInputTests.ReadPilotAsync(RequestInputTests.PilotBody.Replace("shared rules", $"rules-{i}"));
+            if (input.Affinity!.Rank(peers, RoutingPool.For(Model), "eu")[0].DeploymentName == "small") small++;
+        }
+        Assert.InRange(small, 440, 560);
+    }
+
+    [Fact]
+    public async Task HotPrefixFillsWeightedSharesAtomicallyThenUsesRandomInTheSameTier()
+    {
+        var fixture = new Fixture(Source("small", "ProvisionedManaged", 1), Source("large", "ProvisionedManaged", 3),
+            Source("foreign", "ProvisionedManaged") with { Region = "eastus" }, Source("payg"));
+        var affinity = (await RequestInputTests.ReadPilotAsync()).Affinity!;
+        var held = new SelectionResult[8];
+        Parallel.For(0, held.Length, i => held[i] = fixture.Select(affinity: affinity));
+        Assert.Equal(2, held.Count(result => result.Deployment!.DeploymentName == "small"));
+        Assert.Equal(6, held.Count(result => result.Deployment!.DeploymentName == "large"));
+        fixture.Refresh();
+        foreach (var draw in new[] { 0.0, 0.99 })
+        {
+            fixture.Random.Draw = draw;
+            var overflow = fixture.Select(affinity: affinity);
+            using var attempt = overflow.Attempt;
+            Assert.Equal(draw == 0 ? "small" : "large", overflow.Deployment!.DeploymentName);
+        }
+        foreach (var result in held) result.Attempt!.Dispose();
+        var first = fixture.Select(affinity: affinity);
+        using var released = first.Attempt;
+        Assert.Equal(held[0].Deployment!.Tier, first.Deployment!.Tier);
+        Assert.Equal(2, fixture.Random.Draws);
+    }
+
+    [Fact]
+    public async Task AffinityPreservesDegradedAndHalfOpenProbesAndSkipsRetries()
+    {
+        var fixture = new Fixture(Source("slow"), Source("a"), Source("b"), Source("c"));
+        var affinity = (await RequestInputTests.ReadPilotAsync()).Affinity!;
+        fixture.Sample("a", 1);
+        fixture.Sample("slow", 4);
+        var probe = fixture.Select(affinity: affinity);
+        probe.Attempt!.Dispose();
+        Assert.Equal("slow", probe.Deployment!.DeploymentName);
+        fixture.Random.Draw = 0.99;
+        var retry = fixture.Select(tried: [fixture.Id("a")], affinity: affinity);
+        retry.Attempt!.Dispose();
+        Assert.Equal("c", retry.Deployment!.DeploymentName);
+        fixture.Trip("c");
+        fixture.Clock.Advance(TimeSpan.FromSeconds(30));
+        var halfOpen = fixture.Select(affinity: affinity);
+        halfOpen.Attempt!.Complete(HealthOutcome.Success);
+        Assert.Equal("c", halfOpen.Deployment!.DeploymentName);
+        Assert.Equal(5, fixture.Random.Draws);
+    }
+
     [Theory]
     [InlineData(0.0499, "slow")]
     [InlineData(0.05, "healthy")]
@@ -111,14 +199,16 @@ public class SelectionTests
         Assert.Equal("slow0", result.Deployment?.DeploymentName);
     }
 
-    [Fact]
-    public void SkipsThrottledOpenAndMisconfiguredDeployments()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task SkipsThrottledOpenAndMisconfiguredDeployments(bool pilot)
     {
         var fixture = new Fixture(Source("throttled"), Source("open"), Source("misconfigured"), Source("healthy"));
         fixture.Finish("throttled", HealthOutcome.Throttled, "20");
         fixture.Trip("open");
         fixture.Finish("misconfigured", HealthOutcome.Misconfigured);
-        var result = fixture.Select();
+        var result = fixture.Select(affinity: pilot ? (await RequestInputTests.ReadPilotAsync()).Affinity : null);
         using var attempt = result.Attempt;
         Assert.Equal("healthy", result.Deployment?.DeploymentName);
     }
@@ -215,9 +305,9 @@ public class SelectionTests
         }
 
         public string Id(string name) => Table.Deployments.Single(deployment => deployment.DeploymentName == name).Id;
-        public SelectionResult Select(string zone = "eu", string[]? tried = null, ModelKey? model = null) =>
+        public SelectionResult Select(string zone = "eu", string[]? tried = null, ModelKey? model = null, PrefixAffinity? affinity = null) =>
             new DeploymentSelector(Health, Random).Select(Table, RoutingPool.For(model ?? Model), zone,
-                (tried ?? []).ToHashSet(StringComparer.OrdinalIgnoreCase));
+                (tried ?? []).ToHashSet(StringComparer.OrdinalIgnoreCase), affinity);
         public void Finish(string name, HealthOutcome outcome, string? retryAfter = null) =>
             Health.TryAcquire(Id(name))!.Complete(outcome, retryAfter: retryAfter);
         public void Trip(string name)
@@ -235,7 +325,12 @@ public class SelectionTests
     private sealed class FixedRandom : ISelectionRandom
     {
         public double Draw { get; set; }
-        public double NextDouble() => Draw;
+        public int Draws { get; private set; }
+        public double NextDouble()
+        {
+            Draws++;
+            return Draw;
+        }
     }
 
     private sealed class SnapshotHealth(IReadOnlyList<DeploymentHealthSnapshot> snapshots, IHealthState inner) : IHealthState
@@ -245,7 +340,7 @@ public class SelectionTests
         public void Reconcile(RoutingTable table, IReadOnlyDictionary<string, ModelHealthOverride> modelOverrides) =>
             throw new NotSupportedException();
         public IReadOnlyList<DeploymentHealthSnapshot> GetSnapshot() => snapshots;
-        public HealthAttempt? TryAcquire(string deploymentId) =>
-            ++Acquisitions <= RejectCount ? null : inner.TryAcquire(deploymentId);
+        public HealthAttempt? TryAcquire(string deploymentId, int? healthyInFlightLimit = null) =>
+            ++Acquisitions <= RejectCount ? null : inner.TryAcquire(deploymentId, healthyInFlightLimit);
     }
 }

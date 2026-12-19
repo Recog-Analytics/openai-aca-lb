@@ -212,7 +212,7 @@ Backend redirects pass through; the proxy does not follow them.
 Batch and unknown SKUs are excluded. Azure geography `Europe` maps to `eu`; `US` and `United States` map to `us`.
 Other geography names use lowercase with spaces replaced by hyphens.
 Healthy tier 0 deployments receive traffic first, then tier 1, then tier 2.
-Selection uses capacity-weighted random choice within a tier. Weights never compare across tiers.
+Selection defaults to capacity-weighted random choice within a tier. Weights never compare across tiers.
 Degraded deployments rank after all healthy tiers. Five percent of initial attempts probe degraded deployments when available.
 Disabled, open, throttled, and previously tried deployments are excluded.
 
@@ -232,6 +232,37 @@ When the budget is exhausted, the proxy returns the current backend error.
 When only eligible untried throttled deployments remain, the proxy waits once if the shortest delay fits the deadline.
 Otherwise it returns 429 with the shortest `Retry-After`. With no available or throttled candidate, it returns 503.
 Clients should still handle terminal errors and rate limits.
+
+### Optional Responses prefix affinity pilot
+
+The pilot is **off by default**. Use a dedicated authenticated caller for isolated synthetic traffic.
+Only opt in a service that keeps all visit data, identifiers and other variable content out of the system
+prefix, output schema and tool definitions. The proxy checks their structure and cannot verify their content.
+Keep shared service identities out of the pilot.
+
+| Startup setting | Default | Effect |
+| --- | --- | --- |
+| `RequestPipeline__PrefixAffinity__Enabled` | `false` | Enables the pilot for allowlisted callers only. |
+| `RequestPipeline__PrefixAffinity__Callers__0`, `__1`, … | Empty | Exact, case-sensitive caller names from the callers file. An empty list opts nobody in. |
+| `RequestPipeline__PrefixAffinity__TierConcurrency` | `8` | Positive integer split across eligible peers by effective weight, rounded up per peer. |
+
+Only `POST /openai/v1/responses` and `POST /v1/responses` with `prompt_cache_options.mode=explicit` qualify.
+The first input must be a single system message with nonempty `input_text` parts. The last part must carry the
+only `prompt_cache_breakpoint`, exactly `{"mode":"explicit"}`. Subsequent messages must be user text (strings or
+unmarked `input_text` arrays). The pilot supports `text.format` for JSON schema, JSON object or text and
+optional function tools. Unsupported requests follow normal routing. No new request headers are needed.
+
+On healthy first attempts, repeated prefixes prefer the same deployment within the selected tier.
+Busy peers yield to other peers there. If all exceed their shares, selection returns to weighted random
+in that tier. This soft limit measures local concurrent attempts across callers. It cannot measure fleet
+load, available tokens or actual cache contents. See the [selection design](docs/design/load-balancing.md#6-selection).
+
+For a trial, configure the dedicated caller, enable the pilot and restart the isolated replicas. Compare matched
+cold starts, sequential calls, bursts and sustained runs with the flag off and on. Use `x-lb-deployment`,
+`x-lb-region`, `x-lb-attempts` and the existing attempt records (tier, retry reason and backend request ID)
+to correlate provider cache reads and writes with routing. Compare distribution, p95 latency, errors, 429s and
+PAYG cost separately from output length. Keep prompts, identifiers and routing digests out of telemetry.
+To roll back, set `Enabled` to `false` and restart all pilot replicas. No affinity state needs clearing.
 
 ### Deadlines
 

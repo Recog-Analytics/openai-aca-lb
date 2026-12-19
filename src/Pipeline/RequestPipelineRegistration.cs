@@ -17,6 +17,16 @@ public sealed class RequestPipelineOptions
     public int MaximumBodyBytes { get; set; } = RequestInput.DefaultMaximumBodyBytes;
     public TimeSpan StreamingTtfbTimeout { get; set; } = TimeSpan.FromSeconds(15);
     public TimeSpan OverallTimeout { get; set; } = TimeSpan.FromSeconds(120);
+    public PrefixAffinityOptions PrefixAffinity { get; set; } = new();
+}
+
+public sealed class PrefixAffinityOptions
+{
+    public bool Enabled { get; set; }
+    public string[] Callers { get; set; } = [];
+    public int TierConcurrency { get; set; } = 8;
+
+    public bool Includes(string caller) => Enabled && Callers?.Contains(caller, StringComparer.Ordinal) == true;
 }
 
 public static class RequestPipelineRegistration
@@ -31,6 +41,8 @@ public static class RequestPipelineRegistration
                 "Timeouts must be positive; overall timeout cannot exceed 600 seconds.")
             .Validate(options => options.MaximumBodyBytes is > 0 and <= RequestPipelineOptions.MaximumBodyBytesLimit,
                 "MaximumBodyBytes must be between 1 byte and 1 GiB.")
+            .Validate(options => options.PrefixAffinity.TierConcurrency > 0,
+                "PrefixAffinity TierConcurrency must be positive.")
             .ValidateOnStart();
         services.TryAddSingleton<OperationsTelemetry>();
         services.TryAddSingleton<RequestHistory>();
