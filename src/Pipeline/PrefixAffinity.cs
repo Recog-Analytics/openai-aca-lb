@@ -88,8 +88,10 @@ public sealed class PrefixAffinity
                 return null;
             Append(hash, JsonMarshal.GetRawUtf8Value(value));
         }
+        var affinity = new PrefixAffinity(hash.GetHashAndReset());
         observation.Coverage = "eligible";
-        return new(hash.GetHashAndReset());
+        observation.Pilot10Group = affinity.InRollout(10) ? "pilot" : "control";
+        return affinity;
     }
 
     private static int CountMarkers(JsonElement value)

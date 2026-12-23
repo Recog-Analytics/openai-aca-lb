@@ -47,9 +47,12 @@ public partial class RequestPipelineTests
             var data = json.RootElement.GetProperty("data");
             Assert.Equal("MessageData", data.GetProperty("baseType").GetString());
             var properties = data.GetProperty("baseData").GetProperty("properties");
+            string[] fields = i == 0 ? ["EventName", "Mode", "RolloutPercent", "TierConcurrency", "Export"] : ObservationFields;
+            Assert.Equal(fields.Append("CategoryName").Append("EventId").Order(), properties.EnumerateObject().Select(p => p.Name).Order());
             Assert.Equal(names[i], properties.GetProperty("EventName").GetString());
             Assert.Equal("observe", properties.GetProperty("Mode").GetString());
             Assert.Equal("0", properties.GetProperty("RolloutPercent").GetString());
+            if (i == 1) Assert.Equal("control", properties.GetProperty("Pilot10Group").GetString());
         }
         Assert.DoesNotContain("integration-caller", handler.Data);
         Assert.DoesNotContain("shared rules", handler.Data);

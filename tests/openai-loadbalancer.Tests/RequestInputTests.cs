@@ -75,6 +75,10 @@ public sealed class RequestInputTests
          "stream":false,"metadata":{"run":"different each time"},"prompt_cache_key":"ignored"}
         """;
 
+    // Fixed prefixes immediately inside and outside the 10% rollout.
+    internal static readonly string PilotResponsesBody = ResponsesBody.Replace("shared rules", "shared rules 140");
+    internal static readonly string ControlResponsesBody = ResponsesBody.Replace("shared rules", "shared rules 110");
+
     internal static async Task<RequestInput> ReadPrefixAsync(string body = ResponsesBody, string path = "/v1/responses",
         bool inspect = true, string method = "POST")
     {
@@ -92,6 +96,37 @@ public sealed class RequestInputTests
          "response_format":{"type":"json_schema","json_schema":{"name":"result","schema":{"type":"object"}}},
          "tools":[{"type":"function","function":{"name":"lookup","parameters":{"type":"object"}}}]}
         """;
+
+    [Theory]
+    [InlineData("/v1/responses")]
+    [InlineData("/openai/v1/responses")]
+    [InlineData("/v1/chat/completions")]
+    [InlineData("/openai/v1/chat/completions")]
+    [InlineData("/openai/deployments/gpt-4o/chat/completions")]
+    public async Task PilotGroupMatchesRolloutAcrossCacheModesAndUserText(string path)
+    {
+        const string implicitOptions = ""","prompt_cache_options":{"mode":"implicit"}""";
+        const string explicitOptions = ""","prompt_cache_options":{"mode":"explicit","ttl":"30m"}""";
+        var chat = path.EndsWith("/chat/completions", StringComparison.Ordinal);
+        var options = chat ? implicitOptions : explicitOptions;
+        var pilot = chat ? ChatBody.Replace("shared rules", "shared rules 26") : PilotResponsesBody;
+        var control = chat ? ChatBody.Replace("shared rules", "shared rules 81") : ControlResponsesBody;
+        foreach (var (body, group) in new[] { (pilot, "pilot"), (control, "control") })
+        {
+            var changedMode = body.Replace(options, chat ? explicitOptions : implicitOptions);
+            foreach (var variant in new[] { body, body.Replace(options, ""), changedMode, body.Replace("synthetic visit", "other") })
+            {
+                var context = Context(path, variant);
+                context.Request.Method = "POST";
+                var observation = RequestInput.ObservePrefix(context.Request);
+                Assert.NotNull(observation);
+                var input = Assert.IsType<RequestInput>(await RequestInput.ReadAsync(context, CancellationToken.None,
+                    observation: observation));
+                Assert.Equal(group == "pilot", input.Affinity!.InRollout(10));
+                Assert.Equal(group, observation.Pilot10Group);
+            }
+        }
+    }
 
     [Theory]
     [InlineData("/v1/chat/completions")]
