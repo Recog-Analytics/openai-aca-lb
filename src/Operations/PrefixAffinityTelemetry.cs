@@ -16,6 +16,7 @@ public sealed class PrefixAffinityObservation
     public string Api { get; }
     public string CacheMode { get; internal set; } = "unknown";
     public string Coverage { get; internal set; } = "invalid";
+    public string Pilot10Group { get; internal set; } = "ineligible";
     internal ModelKey? Model { get; private set; }
     internal string? ActualRegion { get; private set; }
     internal string? PreferredRegion { get; private set; }
@@ -94,11 +95,11 @@ public sealed class PrefixAffinityTelemetry : IDisposable
     {
         Write(new EventId(6915, "PrefixAffinityObservation"),
             "{EventName} {Mode} {RolloutPercent} {Api} {CacheMode} {Coverage} {Model} {ActualRegion} {PreferredRegion} " +
-            "{Tier} {Choice} {Status} {Outcome} {LatencyMs} {Attempts} {Had429} {Applied}",
+            "{Tier} {Choice} {Status} {Outcome} {LatencyMs} {Attempts} {Had429} {Applied} {Pilot10Group}",
             "PrefixAffinityObservation", settings.Mode, settings.RolloutPercent, observation.Api, observation.CacheMode,
             observation.Coverage, Label((observation.Model ?? model)?.ToString()), Label(observation.ActualRegion),
             Label(observation.PreferredRegion), observation.Tier, observation.Choice, status, outcome, (long)latencyMs,
-            attempts, had429, observation.Applied);
+            attempts, had429, observation.Applied, observation.Pilot10Group);
     }
 
     private void Write(EventId id, string template, params object?[] fields)
