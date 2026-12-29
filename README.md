@@ -254,7 +254,7 @@ Supported POST paths are `/v1/responses`, `/openai/v1/responses`, `/v1/chat/comp
 be unmarked user text. Supported output formats include text, JSON object and JSON schema. Tools must
 be unambiguous function definitions. Unsupported shapes stay on the ordinary path.
 
-For the shared production observation, use **`observe`, `0`, `8`**. Keep `enabled` behind separate approval.
+Shared production stays at **`enabled`, `10`, `8`**. Deployment and any rollout increase require separate approval.
 Remove legacy `Enabled` and `Callers` settings. They cannot activate affinity, and combining them with
 `enabled` fails startup validation. To roll back, set mode to `off`, leave rollout at zero and restart
 all replicas. There is no prefix store to clear. See the [selection design](docs/design/load-balancing.md#optional-prefix-preference)
@@ -279,18 +279,28 @@ Missing rows or exporter failures do not imply zero traffic.
 unmarked requests. `Coverage` describes the request shape (`eligible`, `unmarked`, `unsupported`, `ambiguous`
 or `invalid`). `Model` is a resolved model and version or `unknown`. `ActualRegion` and `Tier` describe the
 first selection, even after retries. `Choice` compares deployments, so `different` can occur within one region.
-`unavailable` means there was no comparison, including lone peers and probes. `Applied` means a preference
-reserved a slot. It must always be false in observe. Status, outcome and latency cover the entire request,
-including streaming. `Had429` includes retried throttles and final 429s.
+`unavailable` means there was no comparison, including lone peers and probes. Status, outcome and latency
+cover the entire request, including streaming. `Had429` includes retried throttles and final 429s.
 
-`Pilot10Group` projects a fixed 10% rollout in both `observe` and `enabled`. Eligible prefixes that pass
-`InRollout(10)` are `pilot`, other eligible prefixes are `control`, and all other requests are `ineligible`.
-Assignment happens before model resolution and stays fixed across changes in user text, available peers,
-retries and the live `RolloutPercent`. A pilot label can have `Choice=unavailable` or `Applied=false`.
-In `off` mode there are no request observations.
+`Pilot10Group` and `Pilot25Group` project `InRollout(10)` and `InRollout(25)` on the same eligible prefix
+before model resolution. Both projections stay fixed in `observe` and `enabled` across changes in user text,
+available peers, retries and `RolloutPercent`. In `off` mode there are no request observations.
+
+| `Pilot10Group` | `Pilot25Group` | Cohort |
+| --- | --- | --- |
+| `pilot` | `pilot` | Initial 10% of eligible prefixes |
+| `control` | `pilot` | Additional 15% of eligible prefixes |
+| `control` | `control` | Remaining 75% of eligible prefixes |
+| `ineligible` | `ineligible` | All other coverage categories |
+
+In `enabled`, use the label matching the active percentage for assignment, even when `Choice=unavailable`
+or `Applied=false`. At 10% the additional 15% belongs to control. At 25% it joins the pilot.
+`Applied=true` means a first-attempt reservation and requires an eligible prefix in the active pilot
+with `Choice=same` or `different`. In `observe` every request follows ordinary routing and `Applied` is false.
+Missing labels (including older observations), other pairs and pairs inconsistent with `Coverage` are unknown.
 
 In the West Europe workspace, replace `<component ID>` with the dedicated Application Insights resource ID.
-Check startup for `observe`, rollout `0`, concurrency `8` and `azure_monitor` before reading exposure.
+Check the expected mode, rollout, concurrency and `azure_monitor` at startup before reading exposure.
 
 ```kusto
 AppTraces
@@ -300,49 +310,65 @@ AppTraces
     Rollout=toint(Properties.RolloutPercent), Concurrency=toint(Properties.TierConcurrency), Export=tostring(Properties.Export)
 ```
 
-Set `startUtc` to the first full hour after all replicas serve the new image and `endUtc` to the exclusive
-end of the observation window. Exclude revision transitions and rollback periods. The first result checks
-hourly totals and label quality. The second breaks down valid observations by group and first choice.
+Run the query separately for each stable image and configuration. Set the UTC bounds to complete hours
+after all replicas have converged and before the next change, excluding transitions and rollbacks.
+Choose one expected configuration (`enabled` at 10 or 25, or `observe` at 0). The first result checks every
+observation in the window. The second compares eligible cohorts only in hours with matching configuration,
+valid label pairs, known choices and consistent boolean `Applied` values.
 
 ```kusto
-let startUtc = todatetime("<UTC start after rollout>");
-let endUtc = bin(now(), 1h);
+let startUtc = todatetime("<inclusive UTC start>");
+let endUtc = todatetime("<exclusive UTC end>");
+let windowMode = "enabled";
+let windowPercent = 10;
 let samples = AppTraces
 | where _ResourceId =~ "<component ID>" and TimeGenerated >= startUtc and TimeGenerated < endUtc
 | extend p=Properties
-| where tostring(p.EventName) == "PrefixAffinityObservation" and tostring(p.Mode) == "observe" and toint(p.RolloutPercent) == 0
-| extend HourUtc=bin(TimeGenerated, 1h), Coverage=tostring(p.Coverage), Label=tostring(p.Pilot10Group), Choice=tostring(p.Choice)
-| extend Valid=(Coverage == "eligible" and Label in ("pilot", "control")) or
-    (Coverage in ("unmarked", "unsupported", "ambiguous", "invalid") and Label == "ineligible")
-| extend Comparable=Valid and Coverage == "eligible" and Choice in ("same", "different");
+| where tostring(p.EventName) == "PrefixAffinityObservation"
+| extend ExpectedConfig=tostring(p.Mode) == windowMode and tostring(p.RolloutPercent) == tostring(windowPercent),
+    HourUtc=bin(TimeGenerated, 1h), Coverage=tostring(p.Coverage), Choice=tostring(p.Choice),
+    G10=tostring(p.Pilot10Group), G25=tostring(p.Pilot25Group), AppliedText=tolower(tostring(p.Applied))
+| extend Cohort=case(
+    isempty(G10) or isempty(G25), "missing",
+    Coverage == "eligible" and G10 == "pilot" and G25 == "pilot", "initial10",
+    Coverage == "eligible" and G10 == "control" and G25 == "pilot", "extra15",
+    Coverage == "eligible" and G10 == "control" and G25 == "control", "remaining75",
+    Coverage in ("unmarked", "unsupported", "ambiguous", "invalid") and G10 == "ineligible" and G25 == "ineligible", "ineligible",
+    "inconsistent")
+| extend Applied=AppliedText == "true", Assignment=case(
+    not(ExpectedConfig) or Cohort in ("missing", "inconsistent"), "unknown",
+    Cohort == "ineligible", "ineligible",
+    windowMode == "observe", "observe",
+    windowMode == "enabled" and windowPercent == 10, G10,
+    windowMode == "enabled" and windowPercent == 25, G25, "unknown");
+let quality = samples
+| summarize AllTargets=count(), Eligible=countif(Coverage == "eligible"), UnexpectedConfig=countif(not(ExpectedConfig)),
+    Missing=countif(Cohort == "missing"), Inconsistent=countif(Cohort == "inconsistent"),
+    InvalidChoice=countif(Choice !in ("same", "different", "unavailable")),
+    InvalidApplied=countif(AppliedText !in ("true", "false") or (Applied and (Assignment != "pilot" or Choice !in ("same", "different")))),
+    Initial10=countif(Cohort == "initial10"), Extra15=countif(Cohort == "extra15"), Remaining75=countif(Cohort == "remaining75"),
+    Pilot=countif(Assignment == "pilot"), Control=countif(Assignment == "control"), Reserved=countif(Applied) by HourUtc
+| extend ValidHour=UnexpectedConfig + Missing + Inconsistent + InvalidChoice + InvalidApplied == 0
+| extend PilotPct=iff(ValidHour and Pilot + Control > 0, 100.0 * Pilot / (Pilot + Control), real(null));
+quality | order by HourUtc asc;
 samples
-| summarize AllTargets=count(), Eligible=countif(Coverage == "eligible"),
-    Missing=countif(isempty(Label)), Invalid=countif(isnotempty(Label) and not(Valid)),
-    Pilot=countif(Valid and Label == "pilot"), Control=countif(Valid and Label == "control"),
-    ComparableRequests=countif(Comparable), Different=countif(Comparable and Choice == "different"),
-    PilotComparable=countif(Comparable and Label == "pilot"),
-    PilotDifferent=countif(Comparable and Label == "pilot" and Choice == "different"),
-    Applied=countif(tobool(p.Applied)) by HourUtc
-| extend PilotPct=iff(Missing + Invalid == 0 and Pilot + Control > 0, 100.0 * Pilot / (Pilot + Control), real(null))
-| order by HourUtc asc;
-samples
-| where Valid
-| summarize Requests=count(), ComparableRequests=countif(Comparable), Different=countif(Comparable and Choice == "different"),
-    Applied=countif(tobool(p.Applied)), Errors=countif(toint(p.Status) >= 400 or tostring(p.Outcome) == "failure"),
+| where Assignment in ("pilot", "control", "observe")
+| join kind=leftsemi (quality | where ValidHour) on HourUtc
+| summarize Requests=count(), ComparableRequests=countif(Choice in ("same", "different")), Different=countif(Choice == "different"),
+    Reserved=countif(Applied), Errors=countif(toint(p.Status) >= 400 or tostring(p.Outcome) == "failure"),
+    ClientAborts=countif(tostring(p.Outcome) == "client_abort"),
     Retried=countif(toint(p.Attempts) > 1), Any429=countif(tobool(p.Had429)),
     Final429=countif(toint(p.Status) == 429), P50ms=percentile(tolong(p.LatencyMs), 50), P95ms=percentile(tolong(p.LatencyMs), 95)
-    by HourUtc, Label, Coverage, Api=tostring(p.Api), Model=tostring(p.Model), CacheMode=tostring(p.CacheMode),
-       Tier=toint(p.Tier), Actual=tostring(p.ActualRegion), Preferred=tostring(p.PreferredRegion)
+    by HourUtc, Cohort, Assignment, Api=tostring(p.Api), Model=tostring(p.Model), CacheMode=tostring(p.CacheMode)
 | order by HourUtc asc, Requests desc
 ```
 
-Discard hours with missing or inconsistent labels, including older observations. Coverage is `Eligible / AllTargets`.
-`PilotPct` measures the pilot share of eligible **requests**. The rollout samples **prefixes**, so one frequent
-prefix can move that share far from 10%. Compare pilot and control within the same window and traffic mix.
-Use `Different / ComparableRequests` for potential movement and `PilotDifferent / PilotComparable` for the
-pilot subset. Skip empty denominators. The preference ignores available concurrency. Both groups follow
-ordinary routing in observe, so these events cannot establish routing effects or attribute cache hits or
-costs to either group. No caller, input, cache key, digest or request identifier is exported.
+Coverage is `Eligible / AllTargets`. `PilotPct` measures the active pilot share of eligible **requests**.
+The rollout samples **prefixes**, so a frequent prefix can shift request shares substantially.
+Compare cohorts within the same window and traffic mix. Use `Reserved / Pilot` for reservation coverage
+and `Different / ComparableRequests` for disagreement with the preferred deployment. Skip empty denominators.
+These events cannot attribute cache hits or costs. No caller, input, cache key, digest, rollout bucket or
+request identifier is exported.
 
 ### Deadlines
 
