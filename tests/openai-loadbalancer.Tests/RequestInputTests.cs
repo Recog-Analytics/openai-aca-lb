@@ -75,9 +75,19 @@ public sealed class RequestInputTests
          "stream":false,"metadata":{"run":"different each time"},"prompt_cache_key":"ignored"}
         """;
 
-    // Fixed prefixes immediately inside and outside the 10% rollout.
-    internal static readonly string PilotResponsesBody = ResponsesBody.Replace("shared rules", "shared rules 140");
-    internal static readonly string ControlResponsesBody = ResponsesBody.Replace("shared rules", "shared rules 110");
+    // Fixed synthetic prefixes immediately inside and outside each rollout.
+    internal static string BoundaryBody(int bucket, bool chat = false)
+    {
+        var suffix = bucket switch
+        {
+            9 => chat ? 26 : 140,
+            10 => chat ? 81 : 110,
+            24 => chat ? 75 : 35,
+            25 => chat ? 83 : 163,
+            _ => throw new ArgumentOutOfRangeException(nameof(bucket))
+        };
+        return (chat ? ChatBody : ResponsesBody).Replace("shared rules", $"shared rules {suffix}");
+    }
 
     internal static async Task<RequestInput> ReadPrefixAsync(string body = ResponsesBody, string path = "/v1/responses",
         bool inspect = true, string method = "POST")
@@ -103,16 +113,15 @@ public sealed class RequestInputTests
     [InlineData("/v1/chat/completions")]
     [InlineData("/openai/v1/chat/completions")]
     [InlineData("/openai/deployments/gpt-4o/chat/completions")]
-    public async Task PilotGroupMatchesRolloutAcrossCacheModesAndUserText(string path)
+    public async Task PilotGroupsMatchBothRolloutBoundariesAcrossCacheModesAndUserText(string path)
     {
         const string implicitOptions = ""","prompt_cache_options":{"mode":"implicit"}""";
         const string explicitOptions = ""","prompt_cache_options":{"mode":"explicit","ttl":"30m"}""";
         var chat = path.EndsWith("/chat/completions", StringComparison.Ordinal);
         var options = chat ? implicitOptions : explicitOptions;
-        var pilot = chat ? ChatBody.Replace("shared rules", "shared rules 26") : PilotResponsesBody;
-        var control = chat ? ChatBody.Replace("shared rules", "shared rules 81") : ControlResponsesBody;
-        foreach (var (body, group) in new[] { (pilot, "pilot"), (control, "control") })
+        foreach (var bucket in new[] { 9, 10, 24, 25 })
         {
+            var body = BoundaryBody(bucket, chat);
             var changedMode = body.Replace(options, chat ? explicitOptions : implicitOptions);
             foreach (var variant in new[] { body, body.Replace(options, ""), changedMode, body.Replace("synthetic visit", "other") })
             {
@@ -122,8 +131,10 @@ public sealed class RequestInputTests
                 Assert.NotNull(observation);
                 var input = Assert.IsType<RequestInput>(await RequestInput.ReadAsync(context, CancellationToken.None,
                     observation: observation));
-                Assert.Equal(group == "pilot", input.Affinity!.InRollout(10));
-                Assert.Equal(group, observation.Pilot10Group);
+                Assert.False(input.Affinity!.InRollout(bucket));
+                Assert.True(input.Affinity.InRollout(bucket + 1));
+                Assert.Equal(bucket < 10 ? "pilot" : "control", observation.Pilot10Group);
+                Assert.Equal(bucket < 25 ? "pilot" : "control", observation.Pilot25Group);
             }
         }
     }

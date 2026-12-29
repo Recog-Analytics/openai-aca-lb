@@ -91,6 +91,7 @@ public sealed class PrefixAffinity
         var affinity = new PrefixAffinity(hash.GetHashAndReset());
         observation.Coverage = "eligible";
         observation.Pilot10Group = affinity.InRollout(10) ? "pilot" : "control";
+        observation.Pilot25Group = affinity.InRollout(25) ? "pilot" : "control";
         return affinity;
     }
 

@@ -15,7 +15,7 @@ public partial class RequestPipelineTests
 {
     private static readonly string[] ObservationFields = [
         "ActualRegion", "Api", "Applied", "Attempts", "CacheMode", "Choice", "Coverage", "EventName", "Had429",
-        "LatencyMs", "Mode", "Model", "Outcome", "Pilot10Group", "PreferredRegion", "RolloutPercent", "Status", "Tier"
+        "LatencyMs", "Mode", "Model", "Outcome", "Pilot10Group", "Pilot25Group", "PreferredRegion", "RolloutPercent", "Status", "Tier"
     ];
 
     [Fact]
@@ -31,8 +31,12 @@ public partial class RequestPipelineTests
         Assert.Empty(services.GetServices<Microsoft.Extensions.Logging.ILoggerProvider>());
     }
 
-    [Fact]
-    public async Task IsolatedExportOnlyContainsConfigAndSafeFirstChoiceAtCompletion()
+    [Theory]
+    [InlineData("observe", 0, 9, "pilot", false)]
+    [InlineData("enabled", 10, 24, "control", false)]
+    [InlineData("enabled", 25, 24, "control", true)]
+    public async Task IsolatedExportOnlyContainsConfigAndSafeFirstChoiceAtCompletion(
+        string mode, int percent, int bucket, string pilot10Group, bool applied)
     {
         var exporter = new CaptureLogs();
         var count = 0;
@@ -46,7 +50,7 @@ public partial class RequestPipelineTests
             }
             await context.Response.WriteAsync("private-response");
         });
-        var settings = new PrefixAffinityOptions { Mode = "observe", RolloutPercent = 0 };
+        var settings = new PrefixAffinityOptions { Mode = mode, RolloutPercent = percent };
         await using (var proxy = await Proxy.StartAsync([
             Source(server, "west", "ProvisionedManaged"), Source(server, "east", "ProvisionedManaged"),
             Source(server, "other-tier")], prefixAffinity: settings, affinityExporter: exporter))
@@ -54,30 +58,32 @@ public partial class RequestPipelineTests
             using var activity = new Activity("private-activity").SetIdFormat(ActivityIdFormat.W3C)
                 .AddBaggage("user.id", "private-user").Start();
             activity.TraceStateString = "tenant=private-state";
-            using var request = Request("/openai/v1/responses", RequestInputTests.PilotResponsesBody);
+            using var request = Request("/openai/v1/responses", RequestInputTests.BoundaryBody(bucket));
             using var response = await proxy.Client.SendAsync(request);
             Assert.Equal(HttpStatusCode.OK, response.StatusCode);
             var record = await CompletedRequestAsync(proxy);
             Assert.Equal(2, server.RequestCount);
             Assert.Equal(2, record.Attempts.Count);
-            Assert.Equal(0, proxy.Health.LimitedAttempts);
+            Assert.Equal(applied ? 1 : 0, proxy.Health.LimitedAttempts);
             proxy.Health.AssertReleased();
             var history = JsonSerializer.Serialize(record);
             Assert.DoesNotContain("affinity", history, StringComparison.OrdinalIgnoreCase);
             Assert.DoesNotContain("Pilot10Group", history);
+            Assert.DoesNotContain("Pilot25Group", history);
         }
 
         Assert.Equal(2, exporter.Events.Count);
         var config = exporter.Events[0];
         Assert.Equal("PrefixAffinityConfiguration", config["EventName"]);
-        Assert.Equal("observe", config["Mode"]);
-        Assert.Equal(0, config["RolloutPercent"]);
+        Assert.Equal(mode, config["Mode"]);
+        Assert.Equal(percent, config["RolloutPercent"]);
         Assert.Equal(8, config["TierConcurrency"]);
         Assert.Equal("azure_monitor", config["Export"]);
         var observed = exporter.Events[1];
         Assert.Equal("PrefixAffinityObservation", observed["EventName"]);
         Assert.Equal("eligible", observed["Coverage"]);
-        Assert.Equal("pilot", observed["Pilot10Group"]);
+        Assert.Equal(pilot10Group, observed["Pilot10Group"]);
+        Assert.Equal("pilot", observed["Pilot25Group"]);
         Assert.Equal("explicit", observed["CacheMode"]);
         Assert.Equal("responses", observed["Api"]);
         Assert.Equal(Model, observed["Model"]);
@@ -90,10 +96,14 @@ public partial class RequestPipelineTests
         Assert.True((long)observed["LatencyMs"]! >= 0);
         Assert.Equal(2, observed["Attempts"]);
         Assert.Equal(true, observed["Had429"]);
-        Assert.Equal(false, observed["Applied"]);
+        Assert.Equal(applied, observed["Applied"]);
         Assert.Equal(ObservationFields.Append("{OriginalFormat}").Order(), observed.Keys.Order());
         Assert.False(exporter.HasContext);
-        var serialized = JsonSerializer.Serialize(exporter.Events);
+        AssertNoPrivateData(JsonSerializer.Serialize(exporter.Events));
+    }
+
+    private static void AssertNoPrivateData(string serialized)
+    {
         foreach (var secret in new[] { "private-", "shared rules", "synthetic visit", "ignored", "lookup", "result",
             "integration-caller", Key, "accounts/", "sha256", "different each time", "managed-identity-token" })
             Assert.DoesNotContain(secret, serialized, StringComparison.OrdinalIgnoreCase);
@@ -102,20 +112,21 @@ public partial class RequestPipelineTests
     [Theory]
     [InlineData("off")]
     [InlineData("observe")]
+    [InlineData("enabled")]
     public async Task OnlyAuthorizedTargetPostsContributeCoverageAndUnresolvedModelsStayPrivate(string mode)
     {
         var exporter = new CaptureLogs();
         await using var server = await Server.StartAsync(context => context.Response.WriteAsync("ok"));
         await using (var proxy = await Proxy.StartAsync([Source(server)],
-            prefixAffinity: new() { Mode = mode }, affinityExporter: exporter))
+            prefixAffinity: new() { Mode = mode, RolloutPercent = 25 }, affinityExporter: exporter))
         {
             var completed = 0;
-            await Send(Path, RequestInputTests.ChatBody, HttpStatusCode.OK);
+            await Send(Path, RequestInputTests.BoundaryBody(10, chat: true), HttpStatusCode.OK);
             await Send("/v1/chat/completions", """{"model":"gpt-4o","messages":[]}""", HttpStatusCode.OK);
             await Send("/openai/v1/chat/completions", RequestInputTests.ChatBody.Replace("implicit", "malformed"), HttpStatusCode.OK);
             await Send("/v1/responses", RequestInputTests.ResponsesBody.Replace("metadata", "prompt_cache_breakpoint"), HttpStatusCode.OK);
             await Send("/v1/responses", """{"model":"private-record-123"}""", HttpStatusCode.BadRequest);
-            await Send("/v1/responses", RequestInputTests.PilotResponsesBody.Replace("gpt-4o", "private-model"), HttpStatusCode.BadRequest);
+            await Send("/v1/responses", RequestInputTests.BoundaryBody(9).Replace("gpt-4o", "private-model"), HttpStatusCode.BadRequest);
             await Send("/v1/responses", "malformed", HttpStatusCode.BadRequest);
             await Send("/v1/responses", RequestInputTests.ResponsesBody, HttpStatusCode.Unauthorized, "bad");
             await Send("/v1/embeddings", """{"model":"gpt-4o"}""", HttpStatusCode.OK);
@@ -136,6 +147,7 @@ public partial class RequestPipelineTests
             var config = Assert.Single(exporter.Events);
             Assert.Equal("PrefixAffinityConfiguration", config["EventName"]);
             Assert.DoesNotContain("Pilot10Group", config.Keys);
+            Assert.DoesNotContain("Pilot25Group", config.Keys);
             return;
         }
         var events = exporter.Events.Skip(1).ToArray();
@@ -143,6 +155,8 @@ public partial class RequestPipelineTests
             events.Select(item => item["Coverage"]));
         Assert.Equal(new[] { "control", "ineligible", "ineligible", "ineligible", "ineligible", "pilot", "ineligible" },
             events.Select(item => item["Pilot10Group"]));
+        Assert.Equal(new[] { "pilot", "ineligible", "ineligible", "ineligible", "ineligible", "pilot", "ineligible" },
+            events.Select(item => item["Pilot25Group"]));
         Assert.Equal("chat.completions", events[0]["Api"]);
         Assert.Equal("implicit", events[0]["CacheMode"]);
         Assert.Equal("unknown", events[4]["Model"]);
@@ -150,6 +164,7 @@ public partial class RequestPipelineTests
         Assert.Equal(0, events[5]["Attempts"]);
         Assert.DoesNotContain("private-", JsonSerializer.Serialize(events));
         Assert.All(events, item => Assert.Equal("unavailable", item["Choice"]));
+        Assert.All(events, item => Assert.Equal(false, item["Applied"]));
     }
 
     private sealed class CaptureLogs : BaseExporter<LogRecord>

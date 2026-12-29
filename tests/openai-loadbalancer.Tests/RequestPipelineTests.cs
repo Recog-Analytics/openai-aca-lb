@@ -409,36 +409,46 @@ public partial class RequestPipelineTests
     }
 
     [Theory]
-    [InlineData("observe", 0, false, false)]
-    [InlineData("enabled", 0, false, false)]
-    [InlineData("enabled", 10, true, false)]
-    [InlineData("enabled", 100, true, true)]
-    public async Task PilotGroupsStayFixedAcrossModesAndMatchReservationsAtTenPercent(
-        string mode, int percent, bool pilotApplied, bool controlApplied)
+    [InlineData("observe", 0, false)]
+    [InlineData("observe", 25, true)]
+    [InlineData("enabled", 0, false)]
+    [InlineData("enabled", 10, false)]
+    [InlineData("enabled", 10, true)]
+    [InlineData("enabled", 25, false)]
+    [InlineData("enabled", 25, true)]
+    [InlineData("enabled", 100, false)]
+    public async Task PilotGroupsStayFixedWhileReservationsFollowTheActiveRollout(string mode, int percent, bool chat)
     {
+        int[] buckets = [9, 10, 24, 25];
+        var expected = buckets.Select(bucket => mode == "enabled" && bucket < percent).ToArray();
+        var path = chat ? "/v1/chat/completions" : "/v1/responses";
         var exporter = new CaptureLogs();
         await using var server = await Server.StartAsync(context => context.Response.WriteAsync("ok"));
         await using (var proxy = await Proxy.StartAsync([Source(server, "west"), Source(server, "east")],
             prefixAffinity: new() { Mode = mode, RolloutPercent = percent }, affinityExporter: exporter))
         {
-            var completed = 0;
-            foreach (var (body, applied) in new[] { (RequestInputTests.PilotResponsesBody, pilotApplied),
-                (RequestInputTests.ControlResponsesBody, controlApplied) })
+            for (var i = 0; i < buckets.Length; i++)
             {
                 var before = proxy.Health.LimitedAttempts;
-                using var request = Request("/v1/responses", body);
+                using var request = Request(path, RequestInputTests.BoundaryBody(buckets[i], chat));
                 using var response = await proxy.Client.SendAsync(request);
                 Assert.Equal(HttpStatusCode.OK, response.StatusCode);
-                completed++;
-                await WaitUntilAsync(() => proxy.History.GetRecent(2).Count == completed);
-                Assert.Equal(applied ? 1 : 0, proxy.Health.LimitedAttempts - before);
+                await WaitUntilAsync(() => proxy.History.GetRecent(buckets.Length).Count == i + 1);
+                Assert.Equal(expected[i] ? 1 : 0, proxy.Health.LimitedAttempts - before);
             }
-            Assert.Equal(2, server.RequestCount);
+            Assert.Equal(buckets.Length, server.RequestCount);
             proxy.Health.AssertReleased();
         }
         var events = exporter.Events.Skip(1).ToArray();
-        Assert.Equal(new[] { "pilot", "control" }, events.Select(item => item["Pilot10Group"]));
-        Assert.Equal(new[] { pilotApplied, controlApplied }, events.Select(item => (bool)item["Applied"]!));
+        Assert.Equal(new[] { "pilot", "control", "control", "control" }, events.Select(item => item["Pilot10Group"]));
+        Assert.Equal(new[] { "pilot", "pilot", "pilot", "control" }, events.Select(item => item["Pilot25Group"]));
+        Assert.All(events, item =>
+        {
+            Assert.Equal(mode, item["Mode"]);
+            Assert.Equal(percent, item["RolloutPercent"]);
+            Assert.Contains(item["Choice"], new object[] { "same", "different" });
+        });
+        Assert.Equal(expected, events.Select(item => (bool)item["Applied"]!));
     }
 
     [Theory]
